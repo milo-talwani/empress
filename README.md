@@ -80,3 +80,23 @@ making it your default; it assumes the configured `control.tone_gamma` describes
 take fresh measurements after a HELIOS write. To compare scorers offline, run `measure-eye` on
 a saved trial NPZ and its map under `maps/visits/`, once with `--dense` and once without.
 The trial's measurement JSON includes the matching registration ID.
+
+
+### Precision and camera retries
+
+A seam is counted as solved only when its narrow-strip score and repeat variation
+fit within `control.acceptance_tolerance` of the target (default `0.001`) and both
+strip widths are repeatable within `control.verification_variation` (default
+`0.0005`). These are score units. Verify the target and tolerances against seams
+that already look excellent before a full live run. Camera noise cannot increase
+the acceptance tolerance.
+
+On an uncertain reading or an exhausted trial budget, the runner can try one
+small pan or tilt increment reported by the camera, rebuild the registration,
+and remeasure that seam. A clear improvement from the shifted pose can be kept
+if repeatable readings from the original pose show an improvement or a tie
+within the acceptance tolerance. Cameras without a readable
+position and motor step retain their original behavior and report the retry
+as unavailable. `camera.retry_camera_shift=false` disables movement.
+`camera.retry_camera_max_pixels` limits the image displacement usable for this
+comparison (default `48`). This works in automatic and review modes.

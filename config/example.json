@@ -18,6 +18,8 @@
     "timeout_seconds": 25.0,
     "motion_guard": true,
     "auto_defocus": true,
+    "retry_camera_shift": true,
+    "retry_camera_max_pixels": 48,
     "defocus_offsets": [0, -20, -40, -60, -80, 20, 40, 60],
     "motion_max_fraction": 0.005,
     "uvc_util": "/Users/bta/Documents/empresssss/bin/uvc-util"
@@ -37,6 +39,8 @@
     "probe_amp": 0.04,
     "max_trials": 12,
     "target_contrast": 0.0,
+    "acceptance_tolerance": 0.001,
+    "verification_variation": 0.0005,
     "min_score_improvement": 0.001,
     "max_repeat_variation": 0.02,
     "max_brightness_drift": 0.05,

@@ -216,6 +216,13 @@ class SeamReading:
     wide_score: float | None = None
     wide_variation: float = 0.0
 
+    def verifies(self, target: float, tolerance: float, variation_limit: float) -> bool:
+        """Require the measured spread to fit inside a fixed acceptance band."""
+        return (
+            max(self.variation, self.wide_variation) <= variation_limit
+            and abs(self.score - target) + self.variation <= tolerance
+        )
+
 
 def tune_seam(
     initial: SeamReading,
@@ -229,12 +236,15 @@ def tune_seam(
     target: float,
     noise_floor: float,
     test_zero: bool,
+    acceptance_tolerance: float = 0.001,
+    verification_variation: float = 0.0005,
+    stop_on_invalid: bool = False,
 ) -> tuple[float | None, bool]:
     """Find the best measured offset; None is an explicit zeroed-seam candidate."""
     best_offset: float | None = 0.0
     best = initial
     measured: dict[float | None, SeamReading | None] = {0.0: initial}
-    if abs(initial.score - target) <= max(noise_floor, initial.variation):
+    if initial.verifies(target, acceptance_tolerance, verification_variation):
         return best_offset, True
 
     def evaluate(offset: float | None) -> None:
@@ -246,19 +256,27 @@ def tune_seam(
         if reading is None:
             return
         margin = max(noise_floor, best.variation, reading.variation)
-        if abs(best.score - target) - abs(reading.score - target) > margin:
+        if reading.verifies(target, acceptance_tolerance, verification_variation) or (
+            abs(best.score - target) - abs(reading.score - target) > margin
+        ):
             best_offset, best = offset, reading
 
     direction = -1 if initial.score > target else 1
     probes = [round(min(high, max(low, direction * step)), 5) for step in (probe, -probe)]
     for offset in probes:
         evaluate(offset)
+        if best.verifies(target, acceptance_tolerance, verification_variation):
+            return best_offset, best_offset != 0.0
+        if stop_on_invalid and measured.get(offset) is None and offset in measured:
+            return best_offset, best_offset != 0.0
     if test_zero:
         evaluate(None)
 
     while len(measured) <= trial_limit:
         samples = sorted((x, val) for x, val in measured.items() if x is not None and val is not None)
-        if len(samples) < 2 or abs(best.score - target) <= max(noise_floor, best.variation):
+        if len(samples) < 2 or best.verifies(target, acceptance_tolerance, verification_variation):
+            break
+        if stop_on_invalid and any(reading is None for reading in measured.values()):
             break
         pairs = list(zip(samples, samples[1:]))
         brackets = [

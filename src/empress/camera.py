@@ -301,12 +301,15 @@ class UVCController:
             raise EmpressError(
                 "uvc-util binary not found; configure camera.uvc_util or position camera manually"
             )
-        proc = subprocess.run(
-            [self.tool, "-N", self.device_name, *args],
-            capture_output=True,
-            text=True,
-            timeout=10,
-        )
+        try:
+            proc = subprocess.run(
+                [self.tool, "-N", self.device_name, *args],
+                capture_output=True,
+                text=True,
+                timeout=10,
+            )
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            raise EmpressError(f"Cannot read or set UVC camera controls: {exc}") from exc
         if proc.returncode != 0:
             raise EmpressError(f"uvc-util {args} failed: {proc.stderr.strip() or proc.stdout.strip()}")
         return proc.stdout.strip()
@@ -330,6 +333,40 @@ class UVCController:
             except EmpressError as exc:
                 out[ctrl] = f"error: {exc}"
         return out
+
+    @staticmethod
+    def parse_pan_tilt(value: str) -> tuple[int, int]:
+        fields = {key: int(number) for key, number in re.findall(r"(pan|tilt)\s*=\s*(-?\d+)", value)}
+        if set(fields) != {"pan", "tilt"}:
+            raise EmpressError(f"Cannot read camera pan and tilt: {value}")
+        return fields["pan"], fields["tilt"]
+
+    def pan_tilt(self) -> tuple[int, int]:
+        return self.parse_pan_tilt(self.get("pan-tilt-abs"))
+
+    def nearby_pan_tilt(self, current: tuple[int, int]) -> tuple[int, int] | None:
+        properties = {}
+        for line in self._call("-S", "pan-tilt-abs").splitlines():
+            name, _, value = line.partition(":")
+            if name.strip() in {"minimum", "maximum", "step-size"}:
+                properties[name.strip()] = self.parse_pan_tilt(value)
+        if not {"minimum", "maximum", "step-size"} <= properties.keys():
+            return None
+        for axis, step in enumerate(properties["step-size"]):
+            if step <= 0:
+                continue
+            for delta in (step, -step):
+                destination = list(current)
+                destination[axis] += delta
+                if all(lo <= x <= hi for lo, x, hi in zip(properties["minimum"], destination, properties["maximum"])):
+                    return destination[0], destination[1]
+        return None
+
+    def set_pan_tilt(self, position: tuple[int, int]) -> None:
+        pan, tilt = position
+        actual = self.parse_pan_tilt(self.set("pan-tilt-abs", f"{{pan={pan},tilt={tilt}}}", settle_seconds=2.5))
+        if actual != position:
+            raise EmpressError(f"Camera pan/tilt read back {actual}, expected {position}")
 
     def find_sharp_focus(self) -> int:
         """Let autofocus settle at the current zoom, then lock the lens again."""

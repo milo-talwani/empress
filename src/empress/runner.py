@@ -5,6 +5,7 @@ from __future__ import annotations
 import copy
 import re
 import time
+from contextlib import AbstractContextManager, contextmanager, nullcontext
 from pathlib import Path
 from typing import Any, Callable, Protocol
 
@@ -56,6 +57,7 @@ class Backend(Protocol):
     def camera_snapshot(self) -> dict[str, Any]: ...
     def find_sharp_focus(self) -> int: ...
     def set_measurement_focus(self, value: int) -> None: ...
+    def nearby_camera_pose(self) -> AbstractContextManager[bool]: ...
     def show_pattern(self, name: str, png_path: Path) -> dict[str, Any]: ...
     def capture(self, mode: str, frames: int, view_name: str) -> tuple[np.ndarray, dict[str, Any]]: ...
     def close(self) -> None: ...
@@ -129,6 +131,30 @@ class LiveBackend:
     def set_measurement_focus(self, value: int) -> None:
         self.uvc.set_focus(value)
         self._view_controls["focus-abs"] = value
+
+    @contextmanager
+    def nearby_camera_pose(self):
+        """Try one native motor increment with the current zoom and focus locked."""
+        try:
+            original = self.uvc.pan_tilt()
+            nearby = self.uvc.nearby_pan_tilt(original)
+        except EmpressError as exc:
+            self.session.event("camera_nudge_unavailable", reason=str(exc))
+            nearby = None
+        if nearby is None:
+            yield False
+            return
+        try:
+            self.uvc.set_pan_tilt(nearby)
+        except EmpressError as exc:
+            self.uvc.set_pan_tilt(original)
+            self.session.event("camera_nudge_unavailable", reason=str(exc))
+            yield False
+            return
+        try:
+            yield True
+        finally:
+            self.uvc.set_pan_tilt(original)
 
     def show_pattern(self, name: str, png_path: Path) -> dict[str, Any]:
         return self.canvas.show(png_path)
@@ -296,6 +322,9 @@ class SyntheticBackend:
     def set_measurement_focus(self, value: int) -> None:
         self.measurement_focus = value
 
+    def nearby_camera_pose(self) -> AbstractContextManager[bool]:
+        return nullcontext(False)
+
     def show_pattern(self, name: str, png_path: Path) -> dict[str, Any]:
         self._active_pattern_name = name
         self._active_pattern = np.asarray(Image.open(png_path).convert("RGB"), dtype=np.float32)
@@ -426,6 +455,14 @@ class UnattendedEyeRunner:
             raise EmpressError("Specify pan and tilt for each live camera view")
         self.ctrl_cfg = config["control"]
         self.cam_cfg = config["camera"]
+        self.target = float(self.ctrl_cfg.get("target_contrast", 0.0))
+        self.acceptance_tolerance = float(self.ctrl_cfg.get("acceptance_tolerance", 0.001))
+        self.verification_variation = float(self.ctrl_cfg.get("verification_variation", 0.0005))
+        self.retry_camera_shift = bool(self.cam_cfg.get("retry_camera_shift", True))
+        if not np.isfinite([self.target, self.acceptance_tolerance, self.verification_variation]).all() or not (
+            0 < self.verification_variation <= self.acceptance_tolerance
+        ):
+            raise EmpressError("Verification variation must be positive and no greater than acceptance tolerance")
 
         self.view_maps: dict[str, dict[str, Any]] = {}
         self.view_blacks: dict[str, np.ndarray] = {}
@@ -505,13 +542,15 @@ class UnattendedEyeRunner:
 
     def _prepare_view(
         self, view: dict[str, Any], locator_meta: dict[str, Any], measure_pattern_name: str,
+        *, position_camera: bool = True,
     ) -> str:
         vname = str(view["name"])
-        self.backend.apply_camera_view(view.get("ptz"))
-        if vname in self.focus_by_view:
-            self.backend.set_measurement_focus(self.focus_by_view[vname])
-        elif bool(self.cam_cfg.get("auto_defocus", self.live)) and not self.dry_run:
-            self._select_focus(view, locator_meta, measure_pattern_name)
+        if position_camera:
+            self.backend.apply_camera_view(view.get("ptz"))
+            if vname in self.focus_by_view:
+                self.backend.set_measurement_focus(self.focus_by_view[vname])
+            elif bool(self.cam_cfg.get("auto_defocus", self.live)) and not self.dry_run:
+                self._select_focus(view, locator_meta, measure_pattern_name)
         black_rgb, loc_rgb, ref_rgb, mapping = self._capture_pose(vname, locator_meta, measure_pattern_name)
         self.view_blacks[vname] = black_rgb
         self._save_preview(self.session.path("captures", f"{vname}-locator-preview.png"), loc_rgb)
@@ -763,11 +802,13 @@ class UnattendedEyeRunner:
         })
         return None
 
-    def _configure_view(self, view: dict[str, Any], locator: dict[str, Any], pattern: str) -> DenseEyeScorer:
+    def _configure_view(
+        self, view: dict[str, Any], locator: dict[str, Any], pattern: str, *, position_camera: bool = True,
+    ) -> DenseEyeScorer:
         self.view_maps.clear()
         self.view_blacks.clear()
         self.view_refs.clear()
-        name = self._prepare_view(view, locator, pattern)
+        name = self._prepare_view(view, locator, pattern, position_camera=position_camera)
         return DenseEyeScorer(self.view_maps[name], self.layout, tone_curve=self.tone_by_view.get(name))
 
     def _widths_confirm(self, before: SeamReading, after: SeamReading) -> bool:
@@ -775,42 +816,50 @@ class UnattendedEyeRunner:
             return True
         narrow = after.score - before.score
         wide = after.wide_score - before.wide_score
-        floor = float(self.ctrl_cfg.get("min_score_improvement", 0.001))
+        floor = min(float(self.ctrl_cfg.get("min_score_improvement", 0.001)), self.verification_variation)
         if abs(narrow) <= max(floor, before.variation, after.variation):
             return abs(wide) <= max(floor, before.wide_variation, after.wide_variation)
         return narrow * wide > 0 and abs(wide) > max(floor, before.wide_variation, after.wide_variation)
 
     def _tune_one(
         self, view: str, scorer: DenseEyeScorer, seam: dict[str, Any], limit: int, label: str,
-        *, apply: bool = True,
+        *, stop_on_invalid: bool = False, use_geometry: bool = True,
     ) -> tuple[dict[str, Any], dict[str, Any] | None]:
         sid = seam["id"]
         trial = SeamTrial(self.session, self.backend.get_helios_state, self._write)
         initial = self._reading(view, scorer, sid, f"{label}-initial")
         if initial is None:
-            return {"status": "deferred", "reason": "invalid_initial_reading"}, None
-        gap = self.geometry.get(view, {}).get(sid)
-        target = float(self.ctrl_cfg.get("target_contrast", 0.0))
+            return {"status": "deferred", "reason": "invalid_initial_reading", "retry_measurement": True}, None
+        gap = self.geometry.get(view, {}).get(sid) if use_geometry else None
+        target = self.target
         floor = float(self.ctrl_cfg.get("min_score_improvement", 0.001))
         if gap is not None and abs(gap) > 0.04 and abs(initial.score - target) > max(floor, initial.variation, 0.005):
             if gap * (initial.score - target) > 0:
                 retry = self._reading(view, scorer, sid, f"{label}-geometry-recheck")
                 if retry is None or gap * (retry.score - target) > 0:
-                    return {"status": "deferred", "reason": "geometry_disagreement", "gap": gap}, None
+                    return {"status": "deferred", "reason": "geometry_disagreement", "gap": gap,
+                            "retry_measurement": True}, None
                 initial = retry
+        if stop_on_invalid and max(initial.variation, initial.wide_variation) > self.verification_variation and (
+            abs(initial.score - target) <= self.acceptance_tolerance + initial.variation
+        ):
+            return {"status": "deferred", "reason": "uncertain_near_target", "retry_measurement": True,
+                    "initial_score": initial.score}, None
         values = [v for edge in get_seam_endpoints(trial.original, seam) for v in edge]
         bound = float(self.ctrl_cfg.get("endpoint_bound", 0.15))
         residual = float(self.ctrl_cfg.get("residual_bound", bound))
         low, high = max(-residual, -bound - min(values)), min(residual, bound - max(values))
         trial_count = 0
+        invalid_trials = 0
         readings: dict[float | None, SeamReading] = {0.0: initial}
 
         def measure(offset: float | None) -> SeamReading | None:
-            nonlocal trial_count
+            nonlocal trial_count, invalid_trials
             trial_count += 1
             trial.apply(offset_seam(trial.original, seam, offset))
             reading = self._reading(view, scorer, sid, f"{label}-try-{trial_count:03d}")
             if reading is None or not self._widths_confirm(initial, reading):
+                invalid_trials += 1
                 trial.apply(trial.original)
                 return None
             readings[offset] = reading
@@ -826,10 +875,13 @@ class UnattendedEyeRunner:
                 trial_limit=limit,
                 target=target, noise_floor=floor,
                 test_zero=not patches_equal(trial.original, offset_seam(trial.original, seam, None)),
+                acceptance_tolerance=self.acceptance_tolerance,
+                verification_variation=self.verification_variation,
+                stop_on_invalid=stop_on_invalid,
             )
             best = trial.original if not improved else offset_seam(trial.original, seam, offset)
             best_reading = readings[offset]
-            if self.anchor_patch is not None:
+            if self.anchor_patch is not None and not (stop_on_invalid and invalid_trials):
                 candidate = copy.deepcopy(trial.original)
                 for rid, mid, side in seam["edges"]:
                     rdata = self.anchor_patch["dev"]["receivers"][str(rid)]["ldms"][str(mid)]["seams"]
@@ -843,25 +895,129 @@ class UnattendedEyeRunner:
                     ):
                         best, best_reading, improved = candidate, anchor_reading, True
                         offset = "anchor"
-            if apply:
-                trial.accept(best)
         finally:
             trial.recover()
+        verified = best_reading.verifies(target, self.acceptance_tolerance, self.verification_variation)
+        resolution = float(self.ctrl_cfg.get("min_power", 0.0025))
+        at_limit = isinstance(offset, (int, float)) and (offset <= low + resolution or offset >= high - resolution)
+        retry = not verified and (
+            invalid_trials > 0 or max(best_reading.variation, best_reading.wide_variation) > self.verification_variation
+            or (trial_count >= limit and not at_limit)
+        )
         return {
-            "status": "improved" if improved else "already_acceptable" if abs(initial.score - target)
-            <= max(floor, initial.variation) else "unchanged",
-            "offset": offset, "trials": trial_count,
-            "initial_score": initial.score, "score": best_reading.score,
+            "status": "improved" if improved else "already_acceptable" if verified else "unchanged",
+            "offset": offset, "trials": trial_count, "invalid_trials": invalid_trials,
+            "initial_score": initial.score, "score": best_reading.score, "verified": verified,
+            "retry_measurement": retry,
         }, best if improved else None
+
+    def _tune_with_retry(
+        self, view: dict[str, Any], scorer: DenseEyeScorer, seam: dict[str, Any], limit: int, label: str,
+        locator: dict[str, Any], pattern: str, *, apply: bool,
+    ) -> tuple[dict[str, Any], dict[str, Any] | None, DenseEyeScorer]:
+        name, sid = str(view["name"]), seam["id"]
+        original = snapshot_seams(self.backend.get_helios_state())
+        result, best = self._tune_one(
+            name, scorer, seam, limit, label, stop_on_invalid=self.live and self.retry_camera_shift,
+        )
+        if result.get("retry_measurement") and self.retry_camera_shift:
+            point = [[seam["pos"] - 0.5, seam["start"] + seam["span"] / 2]]
+            if seam["axis"] == "h":
+                point = [point[0][::-1]]
+            home = project_points(self.view_maps[name], point)
+            shifted_candidate = None
+            moved = False
+            prior_best = best
+            prior_setting = result.get("offset"), result.get("score"), result["status"]
+            reference = best if best is not None else original
+            retry: dict[str, Any] = {"status": "unavailable"}
+            with self.backend.nearby_camera_pose() as moved:
+                if moved:
+                    try:
+                        alternative = self._configure_view(view, locator, pattern, position_camera=False)
+                        displacement = float(np.linalg.norm(project_points(self.view_maps[name], point) - home))
+                        retry = {"status": "unusable", "displacement_pixels": displacement}
+                        if sid in alternative.grids and 0.25 <= displacement <= float(
+                            self.cam_cfg.get("retry_camera_max_pixels", 48)
+                        ):
+                            shifted_result, shifted_candidate = self._tune_one(
+                                name, alternative, seam, limit, f"{label}-shifted", use_geometry=False,
+                            )
+                            retry.update(status="measured", shifted_search=shifted_result)
+                            if shifted_candidate is not None:
+                                retry["shifted_comparison"] = self._compare_in_view(
+                                    name, alternative, sid, shifted_candidate, f"{label}-shifted-check",
+                                    reference=reference,
+                                )
+                    except (CaptureConditionsChanged, UnstableCapture, FocusUnavailable) as exc:
+                        retry.update(status="unusable", reason=str(exc))
+            if moved:
+                # The nudge context restores the physical camera even if registration or capture fails.
+                scorer = self._configure_view(view, locator, pattern, position_camera=False)
+                if shifted_candidate is not None and retry.get("shifted_comparison", {}).get("decision") == "candidate":
+                    try:
+                        home_comparison = self._compare_in_view(
+                            name, scorer, sid, shifted_candidate, f"{label}-return-check", reference=reference,
+                        )
+                    except CaptureConditionsChanged:
+                        home_comparison = {"decision": "unusable", "reason": "unstable_lighting"}
+                    retry["return_comparison"] = home_comparison
+                    if self._home_allows_shift(home_comparison):
+                        best = shifted_candidate
+                        result.update(
+                            status="improved", score=home_comparison["candidate_score"],
+                            offset=shifted_result.get("offset"), verified=home_comparison["candidate_verified"],
+                        )
+                        retry["status"] = "accepted_candidate"
+                try:
+                    if best is not None:
+                        verified_home = self._compare_in_view(name, scorer, sid, best, f"{label}-final-home")
+                        retry["final_home_comparison"] = verified_home
+                        if retry["status"] == "accepted_candidate":
+                            if self._home_allows_shift(verified_home):
+                                result["verified"] = verified_home["candidate_verified"]
+                            else:
+                                best = prior_best
+                                retry["status"] = "return_unusable"
+                                result["offset"], result["score"], result["status"] = prior_setting
+                                result["verified"] = False
+                        elif verified_home["decision"] in {"current", "tie"}:
+                            result.update(status="already_acceptable" if verified_home["current_verified"] else "unchanged",
+                                          score=verified_home["current_score"], offset=0.0,
+                                          verified=verified_home["current_verified"])
+                            best = None
+                        else:
+                            result["verified"] = verified_home.get("candidate_verified", False)
+                    else:
+                        confirmed = self._reading(name, scorer, sid, f"{label}-final-home")
+                        result["verified"] = bool(confirmed and confirmed.verifies(
+                            self.target, self.acceptance_tolerance, self.verification_variation,
+                        ))
+                        if result["verified"]:
+                            result.update(status="already_acceptable", score=confirmed.score)
+                except CaptureConditionsChanged:
+                    result["verified"] = False
+                    if retry["status"] == "accepted_candidate":
+                        best = prior_best
+                        retry["status"] = "return_unusable"
+                        result["offset"], result["score"], result["status"] = prior_setting
+                    retry["final_home_comparison"] = {"decision": "unusable", "reason": "unstable_lighting"}
+            result["camera_retry"] = retry
+        if apply and best is not None:
+            SeamTrial(self.session, self.backend.get_helios_state, self._write).accept(best)
+        return result, best, scorer
 
     def _compare_in_view(
         self, name: str, scorer: DenseEyeScorer, sid: str, candidate: dict[str, Any], label: str,
+        *, reference: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         trial = SeamTrial(self.session, self.backend.get_helios_state, self._write)
-        before = self._reading(name, scorer, sid, f"{label}-current")
-        if before is None:
-            return {"decision": "unusable"}
         try:
+            if reference is not None:
+                trial.apply(reference)
+            before = self._reading(name, scorer, sid, f"{label}-current")
+            if before is None:
+                return {"decision": "unusable"}
             trial.apply(candidate)
             after = self._reading(name, scorer, sid, f"{label}-candidate")
         finally:
@@ -873,10 +1029,27 @@ class UnattendedEyeRunner:
         target = float(self.ctrl_cfg.get("target_contrast", 0.0))
         margin = max(float(self.ctrl_cfg.get("min_score_improvement", 0.001)), before.variation, after.variation)
         improvement = abs(before.score - target) - abs(after.score - target)
+        current_verified = before.verifies(target, self.acceptance_tolerance, self.verification_variation)
+        candidate_verified = after.verifies(target, self.acceptance_tolerance, self.verification_variation)
+        if current_verified != candidate_verified:
+            # Allow a clearly measurable small move that crosses the acceptance threshold.
+            margin = max(before.variation, after.variation)
         return {
             "decision": "candidate" if improvement > margin else "current" if improvement < -margin else "tie",
             "current_score": before.score, "candidate_score": after.score, "margin": margin,
+            "current_verified": current_verified, "candidate_verified": candidate_verified,
+            "repeatable": max(before.variation, before.wide_variation, after.variation, after.wide_variation)
+            <= self.verification_variation,
+            "upper_regression": max(0.0, -improvement) + before.variation + after.variation,
         }
+
+    def _home_allows_shift(self, comparison: dict[str, Any]) -> bool:
+        """A shifted win may pass a repeatable home comparison with no meaningful regression."""
+        if not comparison.get("repeatable"):
+            return False
+        if comparison["decision"] == "candidate":
+            return True
+        return comparison["decision"] == "tie" and comparison["upper_regression"] <= self.acceptance_tolerance
 
     @staticmethod
     def _overlap_decision(votes: dict[str, str], source: str, primary: str | None) -> str:
@@ -988,13 +1161,16 @@ class UnattendedEyeRunner:
                     self.tone_by_view.pop(name, None)
                     comparison = {"decision": "unusable"}
                     scorer = self._configure_view(view, locator, pattern)
-            accepted = comparison["decision"] == "candidate" or (
-                sid in overrides and comparison["decision"] != "unusable"
-            )
+            shifted_win = result.get("camera_retry", {}).get("status") == "accepted_candidate"
+            accepted = (
+                self._home_allows_shift(comparison) if shifted_win else comparison["decision"] == "candidate"
+            ) or (sid in overrides and comparison["decision"] != "unusable")
             if accepted:
                 SeamTrial(self.session, self.backend.get_helios_state, self._write).accept(candidate)
             status = "operator_override" if accepted and sid in overrides else "improved" if accepted else "deferred"
-            yield sid, {**result, "status": status, "review_verification": comparison}
+            yield sid, {**result, "status": status,
+                        "verified": accepted and comparison.get("candidate_verified", False),
+                        "review_verification": comparison}
 
     def _run_seams(
         self, locator: dict[str, Any], pattern: str, passes: int | None, resume: bool,
@@ -1042,6 +1218,7 @@ class UnattendedEyeRunner:
                 self.session.event("view_deferred", view=name, reason=str(exc))
                 continue
             pending: dict[str, tuple[dict[str, Any], dict[str, Any] | None]] = {}
+            pose_lost = False
             coverage[name] = sorted(scorer.grids)
             self.session.event("view_new_seams", view=name)
             for sid in scorer.grids:
@@ -1052,19 +1229,34 @@ class UnattendedEyeRunner:
                     continue
                 for attempt in range(2):
                     try:
-                        result, candidate = self._tune_one(
-                            name, scorer, seams[sid], limit, f"{name}-{sid}-{attempt}", apply=self.review is None,
+                        result, candidate, scorer = self._tune_with_retry(
+                            view, scorer, seams[sid], limit, f"{name}-{sid}-{attempt}", locator, pattern,
+                            apply=self.review is None,
                         )
                         break
                     except CaptureConditionsChanged:
                         self.tone_by_view.pop(name, None)
                         result, candidate = {"status": "deferred", "reason": "unstable_lighting"}, None
-                        scorer = self._configure_view(view, locator, pattern)
-                if self.review and (candidate is not None or result["status"] == "deferred"):
+                        try:
+                            scorer = self._configure_view(view, locator, pattern)
+                        except (FocusUnavailable, UnstableCapture) as exc:
+                            deferred_views[name] = str(exc)
+                            pose_lost = True
+                            break
+                    except (FocusUnavailable, UnstableCapture) as exc:
+                        deferred_views[name] = str(exc)
+                        result, candidate = {"status": "deferred", "reason": "camera_view_unverified"}, None
+                        pose_lost = True
+                        break
+                if self.review and not pose_lost and (candidate is not None or result["status"] == "deferred"):
                     pending[sid] = ({"view": name, **result}, candidate)
                 else:
                     results[sid] = {"view": name, **result}
                     atomic_write_json(key, checkpoint)
+                if pose_lost:
+                    break
+            if pose_lost:
+                continue
 
             self.session.event("view_overlap_seams", view=name)
             view_overlaps = overlaps.setdefault(name, {})
@@ -1082,17 +1274,30 @@ class UnattendedEyeRunner:
                     continue
                 for attempt in range(2):
                     try:
-                        proposal, candidate = self._tune_one(
-                            name, scorer, seams[sid], limit, f"{name}-{sid}-overlap-{attempt}", apply=False,
+                        proposal, candidate, scorer = self._tune_with_retry(
+                            view, scorer, seams[sid], limit, f"{name}-{sid}-overlap-{attempt}", locator, pattern,
+                            apply=False,
                         )
                         break
                     except CaptureConditionsChanged:
                         self.tone_by_view.pop(name, None)
                         proposal, candidate = {"status": "deferred", "reason": "unstable_lighting"}, None
-                        scorer = self._configure_view(view, locator, pattern)
+                        try:
+                            scorer = self._configure_view(view, locator, pattern)
+                        except (FocusUnavailable, UnstableCapture) as exc:
+                            deferred_views[name] = str(exc)
+                            pose_lost = True
+                            break
+                    except (FocusUnavailable, UnstableCapture) as exc:
+                        deferred_views[name] = str(exc)
+                        proposal, candidate = {"status": "deferred", "reason": "camera_view_unverified"}, None
+                        pose_lost = True
+                        break
                 if candidate is None:
                     view_overlaps[sid] = proposal
                     atomic_write_json(key, checkpoint)
+                    if pose_lost:
+                        break
                     continue
 
                 comparisons = {}
@@ -1119,7 +1324,10 @@ class UnattendedEyeRunner:
                     continue
                 if decision == "candidate":
                     SeamTrial(self.session, self.backend.get_helios_state, self._write).accept(candidate)
-                    results[sid] = {"view": name, **proposal}
+                    results[sid] = {"view": name, **proposal, "verified": all(
+                        comparison.get("candidate_verified", False)
+                        for comparison in comparisons.values() if comparison["decision"] != "unusable"
+                    )}
                     view_overlaps[sid] = entry
                     atomic_write_json(key, checkpoint)
                     scorer = self._configure_view(view, locator, pattern)
@@ -1135,6 +1343,8 @@ class UnattendedEyeRunner:
                     entry["neighbor_scores"] = rechecked
                 view_overlaps[sid] = entry
                 atomic_write_json(key, checkpoint)
+            if pose_lost:
+                continue
             if pending:
                 for sid, result in self._review_view(view, locator, pattern, seams, pending):
                     if sid in results and "comparisons" in result:
@@ -1156,8 +1366,11 @@ class UnattendedEyeRunner:
             "overlaps": overlaps,
             "coverage_by_view": coverage,
             "deferred_views": deferred_views,
+            "acceptance": {"target": self.target, "tolerance": self.acceptance_tolerance,
+                           "max_variation": self.verification_variation},
             "review_queue": {
-                "seams": sorted(sid for sid, result in results.items() if result["status"] in {"deferred", "unchanged"}),
+                "seams": sorted(sid for sid, result in results.items()
+                                if not result.get("verified") and result["status"] != "operator_skipped"),
                 "overlaps": {name: sorted(sid for sid, result in records.items()
                                           if result["status"] in {"deferred", "disputed"})
                              for name, records in overlaps.items()},
@@ -1166,8 +1379,7 @@ class UnattendedEyeRunner:
             "uncovered_seams": sorted(set(seams) - covered),
             "disputed_seams": sorted({sid for records in overlaps.values() for sid, result in records.items()
                                       if result["status"] == "disputed"}),
-            "solved_seams": sorted(sid for sid, result in results.items()
-                                  if result["status"] in {"improved", "already_acceptable"}),
+            "solved_seams": sorted(sid for sid, result in results.items() if result.get("verified")),
             "excluded_seams": sorted(self.exclude_seam_ids),
         }
         atomic_write_json(self.session.path("summary.json"), summary)
