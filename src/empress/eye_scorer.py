@@ -349,17 +349,17 @@ def detect_occlusion(
     cv2.fillPoly(mask, [poly], 1)
     active = (mask > 0) & (ref_small > 15.0)
     if active.sum() < 20:
-        return {"occluded": False, "occluded_fraction": 0.0, "active_pixels": int(active.sum())}
+        return {"occluded": False, "occluded_fraction": 0.0, "active_pixels": int(active.sum()), "brightness_ratio": None}
 
     scale = float(np.percentile(cur_small[active], 85) / max(np.percentile(ref_small[active], 85), 1.0))
-    scale = max(scale, 0.25)
-    expected = ref_small[active] * scale
+    expected = ref_small[active] * max(scale, 0.25)
     dropped = cur_small[active] < expected * (1.0 - float(drop_threshold))
     frac = float(np.mean(dropped))
     return {
         "occluded": frac > float(max_area_fraction),
         "occluded_fraction": frac,
         "active_pixels": int(active.sum()),
+        "brightness_ratio": scale,
     }
 
 

@@ -73,6 +73,7 @@ class LiveBackend:
         )
         self._stream: UVCStream | None = None
         self._stream_mode: str | None = None
+        self._view_controls: dict[str, Any] = {}
 
     def get_helios_state(self) -> dict[str, Any]:
         return self.helios.get_state()
@@ -103,8 +104,13 @@ class LiveBackend:
         )
 
     def apply_camera_view(self, ptz: dict[str, Any] | None) -> dict[str, Any] | None:
+        self._view_controls = {}
         if ptz is None:
             return None
+        for key, control in (("focus", "focus-abs"), ("exposure_time_abs", "exposure-time-abs"),
+                             ("gain", "gain"), ("white_balance_temp", "white-balance-temp")):
+            if key in ptz:
+                self._view_controls[control] = int(ptz[key])
         if self._stream is not None:
             self._stream.close()
             self._stream = None
@@ -127,6 +133,8 @@ class LiveBackend:
                 log_path=self.session.path("camera.log"),
             )
             self._stream_mode = mode
+            controls = {**self.config["camera"].get("capture_controls", {}), **self._view_controls}
+            self.uvc.lock_capture_controls(controls)
         return self._stream.capture(frames)
 
     def close(self) -> None:
@@ -411,50 +419,55 @@ class UnattendedEyeRunner:
         raise EmpressError(f"Persistent motion or occlusion on view {view_name!r}; aborting safely")
 
     def _register_views(self, locator_meta: dict[str, Any], measure_pattern_name: str) -> None:
+        for view in self.views:
+            self._prepare_view(view, locator_meta, measure_pattern_name)
+
+    def _prepare_view(
+        self, view: dict[str, Any], locator_meta: dict[str, Any], measure_pattern_name: str,
+    ) -> str:
         patterns_dir = self.session.path("patterns")
         frames = int(self.ctrl_cfg.get("capture_frames", 30))
-        for view in self.views:
-            vname = str(view["name"])
-            self.backend.apply_camera_view(view.get("ptz"))
+        vname = str(view["name"])
+        self.backend.apply_camera_view(view.get("ptz"))
+        self.backend.show_pattern("black", patterns_dir / "black.png")
+        black_rgb = self._capture_clean(vname, frames, check_occlusion=False)
+        self.view_blacks[vname] = black_rgb
+        np.savez_compressed(self.session.path("captures", f"{vname}-black.npz"), mean=black_rgb)
 
-            self.backend.show_pattern("black", patterns_dir / "black.png")
-            black_rgb = self._capture_clean(vname, frames, check_occlusion=False)
-            self.view_blacks[vname] = black_rgb
-            np.savez_compressed(self.session.path("captures", f"{vname}-black.npz"), mean=black_rgb)
+        self.backend.show_pattern("locator", patterns_dir / "locator.png")
+        loc_rgb = self._capture_clean(vname, frames, check_occlusion=False)
+        np.savez_compressed(self.session.path("captures", f"{vname}-locator.npz"), mean=loc_rgb)
+        self._save_preview(self.session.path("captures", f"{vname}-locator-preview.png"), loc_rgb)
+        mapping = register_locator(loc_rgb, locator_meta, black_rgb=black_rgb)
+        mapping["view_name"] = vname
+        mapping["camera"] = self.backend.camera_snapshot()
+        self.view_maps[vname] = mapping
+        atomic_write_json(self.session.path("maps", f"{vname}.json"), mapping)
 
-            self.backend.show_pattern("locator", patterns_dir / "locator.png")
-            loc_rgb = self._capture_clean(vname, frames, check_occlusion=False)
-            np.savez_compressed(self.session.path("captures", f"{vname}-locator.npz"), mean=loc_rgb)
-            self._save_preview(self.session.path("captures", f"{vname}-locator-preview.png"), loc_rgb)
-            mapping = register_locator(loc_rgb, locator_meta, black_rgb=black_rgb)
-            mapping["view_name"] = vname
-            mapping["camera"] = self.backend.camera_snapshot()
-            self.view_maps[vname] = mapping
-            atomic_write_json(self.session.path("maps", f"{vname}.json"), mapping)
+        overlay = render_registration_overlay(loc_rgb, mapping, self.layout)
+        self._save_preview(self.session.path("maps", f"{vname}-overlay.png"), overlay)
 
-            overlay = render_registration_overlay(loc_rgb, mapping, self.layout)
-            self._save_preview(self.session.path("maps", f"{vname}-overlay.png"), overlay)
+        scorer = EyeScorer(mapping, self.layout)
+        if not scorer.covered_seam_ids:
+            raise EmpressError(f"View {vname!r} covers 0 seams inside its registered marker hull")
+        self.view_scorers[vname] = scorer
 
-            scorer = EyeScorer(mapping, self.layout)
-            if not scorer.covered_seam_ids:
-                raise EmpressError(f"View {vname!r} covers 0 seams inside its registered marker hull")
-            self.view_scorers[vname] = scorer
+        # Capture unobstructed reference frame at the measurement pattern for occlusion guard
+        self.backend.show_pattern(measure_pattern_name, patterns_dir / f"{measure_pattern_name}.png")
+        ref_rgb = self._capture_clean(vname, frames, check_occlusion=False)
+        self.view_refs[vname] = ref_rgb
+        self._save_preview(self.session.path("captures", f"{vname}-ref.png"), ref_rgb)
 
-            # Capture unobstructed reference frame at the measurement pattern for occlusion guard
-            self.backend.show_pattern(measure_pattern_name, patterns_dir / f"{measure_pattern_name}.png")
-            ref_rgb = self._capture_clean(vname, frames, check_occlusion=False)
-            self.view_refs[vname] = ref_rgb
-            self._save_preview(self.session.path("captures", f"{vname}-ref.png"), ref_rgb)
-
-            self.session.event(
-                "view_registered",
-                view=vname,
-                markers=len(mapping["marker_ids"]),
-                mapping_kind=mapping["kind"],
-                max_error=mapping["max_error"],
-                loo_max_error=mapping["loo_max_error"],
-                covered_seams=len(scorer.covered_seam_ids),
-            )
+        self.session.event(
+            "view_registered",
+            view=vname,
+            markers=len(mapping["marker_ids"]),
+            mapping_kind=mapping["kind"],
+            max_error=mapping["max_error"],
+            loo_max_error=mapping["loo_max_error"],
+            covered_seams=len(scorer.covered_seam_ids),
+        )
+        return vname
 
     def _measure_all_views(self, label: str, pattern_name: str = "gray160") -> dict[str, Any]:
         patterns_dir = self.session.path("patterns")

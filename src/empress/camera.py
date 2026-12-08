@@ -331,6 +331,29 @@ class UVCController:
                 out[ctrl] = f"error: {exc}"
         return out
 
+    def lock_capture_controls(self, configured: dict[str, Any]) -> None:
+        """Set configured controls after opening the stream and verify readable manual modes."""
+        if not self.available and not configured:
+            return
+        requested = dict(configured)
+        if self.available:
+            observed = self.snapshot()
+            for control, manual in (
+                ("auto-focus", "false"),
+                ("auto-exposure-mode", "1"),
+                ("auto-white-balance-temp", "false"),
+            ):
+                actual = observed.get(control)
+                if actual is not None and not actual.startswith("error:"):
+                    requested[control] = manual
+        for control, value in sorted(requested.items(), key=lambda item: not item[0].startswith("auto-")):
+            expected = str(value).lower()
+            actual = self.get(control).strip().lower()
+            if actual != expected:
+                actual = self.set(control, expected).strip().lower()
+            if actual != expected:
+                raise EmpressError(f"Camera control {control} read back {actual!r}, expected {expected!r}")
+
     def apply_view(self, ptz: dict[str, Any] | None) -> dict[str, str] | None:
         """Apply optional per-view pan/tilt, zoom, focus, or exposure settings via USB UVC."""
         if not ptz:
