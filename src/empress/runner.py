@@ -13,27 +13,24 @@ from PIL import Image
 from .camera import UVCController, UVCStream
 from .canvas import build_canvas_transport
 from .eye_scorer import (
-    EyeScorer,
-    bands_to_signed_channels,
+    DenseEyeScorer,
     detect_occlusion,
-    merge_view_scores,
-    render_eye_overlay,
 )
 from .helios import HeliosClient, apply_patch, ensure_hdcp_none, save_baseline
 from .layout import verify_inventory
 from .patches import (
     SEAM_FIELDS,
-    channel_definitions,
-    channel_vector_to_patch,
-    patch_to_channel_vector,
+    flatten_patch,
+    get_seam_endpoints,
+    offset_seam,
     patches_equal,
     snapshot_seams,
-    zero_patch,
 )
 from .patterns import generate_pattern_pack
 from .registration import register_locator, render_registration_overlay
+from .seam_trial import SeamTrial
 from .session import EmpressError, Session, atomic_write_json, read_json
-from .zero_crossing import ZeroCrossingController, compute_response_calibration
+from .zero_crossing import SeamReading, tune_seam
 
 
 class Backend(Protocol):
@@ -353,6 +350,14 @@ class SyntheticBackend:
         pass
 
 
+class UnstableCapture(EmpressError):
+    """Repeated motion or occlusion prevented a clean image."""
+
+
+class CaptureConditionsChanged(EmpressError):
+    """Measurements in a candidate comparison no longer share the same conditions."""
+
+
 class UnattendedEyeRunner:
     """Orchestrates dry-run or unattended closed-loop simulated-eye seam correction."""
 
@@ -383,13 +388,15 @@ class UnattendedEyeRunner:
         self.view_maps: dict[str, dict[str, Any]] = {}
         self.view_blacks: dict[str, np.ndarray] = {}
         self.view_refs: dict[str, np.ndarray] = {}
-        self.view_scorers: dict[str, EyeScorer] = {}
 
     def _save_preview(self, path: Path, rgb: np.ndarray) -> None:
         path.parent.mkdir(parents=True, exist_ok=True)
         Image.fromarray(np.clip(rgb, 0, 255).astype(np.uint8)).save(path)
 
-    def _capture_clean(self, view_name: str, frames: int, check_occlusion: bool = True) -> np.ndarray:
+    def _capture_clean(
+        self, view_name: str, frames: int, check_occlusion: bool = True,
+        brightness_limit: float | None = None,
+    ) -> np.ndarray:
         motion_limit = float(self.cam_cfg.get("motion_max_fraction", 0.005))
         occ_drop = float(self.ctrl_cfg.get("occlusion_drop_threshold", 0.15))
         occ_area = float(self.ctrl_cfg.get("occlusion_max_area_fraction", 0.05))
@@ -415,12 +422,11 @@ class UnattendedEyeRunner:
                         occluded_fraction=occ["occluded_fraction"],
                     )
                     continue
+                ratio = occ["brightness_ratio"]
+                if brightness_limit is not None and (ratio is None or abs(ratio - 1) > brightness_limit):
+                    raise CaptureConditionsChanged(f"Gray reference changed in {view_name}")
             return rgb
-        raise EmpressError(f"Persistent motion or occlusion on view {view_name!r}; aborting safely")
-
-    def _register_views(self, locator_meta: dict[str, Any], measure_pattern_name: str) -> None:
-        for view in self.views:
-            self._prepare_view(view, locator_meta, measure_pattern_name)
+        raise UnstableCapture(f"Persistent motion or occlusion on view {view_name!r}")
 
     def _prepare_view(
         self, view: dict[str, Any], locator_meta: dict[str, Any], measure_pattern_name: str,
@@ -432,11 +438,9 @@ class UnattendedEyeRunner:
         self.backend.show_pattern("black", patterns_dir / "black.png")
         black_rgb = self._capture_clean(vname, frames, check_occlusion=False)
         self.view_blacks[vname] = black_rgb
-        np.savez_compressed(self.session.path("captures", f"{vname}-black.npz"), mean=black_rgb)
 
         self.backend.show_pattern("locator", patterns_dir / "locator.png")
         loc_rgb = self._capture_clean(vname, frames, check_occlusion=False)
-        np.savez_compressed(self.session.path("captures", f"{vname}-locator.npz"), mean=loc_rgb)
         self._save_preview(self.session.path("captures", f"{vname}-locator-preview.png"), loc_rgb)
         mapping = register_locator(loc_rgb, locator_meta, black_rgb=black_rgb)
         mapping["view_name"] = vname
@@ -446,11 +450,6 @@ class UnattendedEyeRunner:
 
         overlay = render_registration_overlay(loc_rgb, mapping, self.layout)
         self._save_preview(self.session.path("maps", f"{vname}-overlay.png"), overlay)
-
-        scorer = EyeScorer(mapping, self.layout)
-        if not scorer.covered_seam_ids:
-            raise EmpressError(f"View {vname!r} covers 0 seams inside its registered marker hull")
-        self.view_scorers[vname] = scorer
 
         # Capture unobstructed reference frame at the measurement pattern for occlusion guard
         self.backend.show_pattern(measure_pattern_name, patterns_dir / f"{measure_pattern_name}.png")
@@ -465,332 +464,210 @@ class UnattendedEyeRunner:
             mapping_kind=mapping["kind"],
             max_error=mapping["max_error"],
             loo_max_error=mapping["loo_max_error"],
-            covered_seams=len(scorer.covered_seam_ids),
         )
         return vname
 
-    def _measure_all_views(self, label: str, pattern_name: str = "gray160") -> dict[str, Any]:
-        patterns_dir = self.session.path("patterns")
-        frames = int(self.ctrl_cfg.get("capture_frames", 30))
-        repeats = int(self.ctrl_cfg.get("repeats", 2))
-        allow_h = bool(self.ctrl_cfg.get("allow_horizontal_gradient", False))
-
-        per_repeat_views: list[list[dict[str, Any]]] = [[] for _ in range(repeats)]
-        if len(self.views) == 1:
-            vname = str(self.views[0]["name"])
-            self.backend.show_pattern(pattern_name, patterns_dir / f"{pattern_name}.png")
-            for rep in range(repeats):
-                rgb = self._capture_clean(vname, frames, check_occlusion=True)
-                sr = self.view_scorers[vname].score(rgb, black_rgb=self.view_blacks[vname])
-                per_repeat_views[rep].append(sr)
-                if rep == 0:
-                    overlay = render_eye_overlay(rgb, self.view_maps[vname], self.layout, sr)
-                    self._save_preview(self.session.path("captures", f"{label}-{vname}-eye.png"), overlay)
-        else:
-            for view in self.views:
-                vname = str(view["name"])
-                self.backend.apply_camera_view(view.get("ptz"))
-                self.backend.show_pattern(pattern_name, patterns_dir / f"{pattern_name}.png")
-                for rep in range(repeats):
-                    rgb = self._capture_clean(vname, frames, check_occlusion=True)
-                    sr = self.view_scorers[vname].score(rgb, black_rgb=self.view_blacks[vname])
-                    per_repeat_views[rep].append(sr)
-                    if rep == 0:
-                        overlay = render_eye_overlay(rgb, self.view_maps[vname], self.layout, sr)
-                        self._save_preview(self.session.path("captures", f"{label}-{vname}-eye.png"), overlay)
-
-        repeat_merged = [merge_view_scores(vr_list, self.layout) for vr_list in per_repeat_views]
-        overall = merge_view_scores([sr for vr_list in per_repeat_views for sr in vr_list], self.layout)
-
-        repeat_channels = []
-        repeat_valid = []
-        for rm in repeat_merged:
-            ch_err, ch_val, _ = bands_to_signed_channels(rm, self.layout, allow_horizontal_gradient=allow_h)
-            repeat_channels.append(ch_err.tolist())
-            repeat_valid.append(ch_val)
-
-        err, valid, defs = bands_to_signed_channels(overall, self.layout, allow_horizontal_gradient=allow_h)
-        combined_valid = valid & np.all(np.stack(repeat_valid, axis=0), axis=0)
-
-        result = {
-            "label": label,
-            "pattern": pattern_name,
-            "merged": overall,
-            "signed_channels": err.tolist(),
-            "repeat_channels": repeat_channels,
-            "valid": combined_valid.tolist(),
-            "channels": defs,
-        }
-        atomic_write_json(self.session.path("measurements", f"{label}.json"), result)
-        return result
-
     def run(self, passes: int | None = None, resume: bool = False) -> dict[str, Any]:
-        """Execute dry-run or full unattended closed-loop simulated-eye correction."""
-        allow_h = bool(self.ctrl_cfg.get("allow_horizontal_gradient", False))
-        endpoint_bound = float(self.ctrl_cfg.get("endpoint_bound", 0.15))
-        residual_bound = float(self.ctrl_cfg.get("residual_bound", 0.15))
-        initial_power = float(self.ctrl_cfg.get("initial_power", 0.04))
-        min_power = float(self.ctrl_cfg.get("min_power", 0.0025))
-        probe_amp = float(self.ctrl_cfg.get("probe_amp", 0.04))
-        settle_s = float(self.ctrl_cfg.get("settle_seconds", 0.6))
-        total_passes = int(passes if passes is not None else self.ctrl_cfg.get("passes", 12))
+        """Run the existing dry-run or tune seams individually."""
         measure_pattern = str(self.ctrl_cfg.get("measure_pattern", "gray160"))
-
         with self.session.lock():
             if self.live and not self.dry_run and not self.layout.get("ordering_verified"):
-                raise EmpressError(
-                    "layout.ordering_verified must be True before live closed-loop seam writes"
-                )
-
+                raise EmpressError("Verify physical module ordering before live seam writes")
             state = self.backend.get_helios_state()
             verify_inventory(self.layout, state)
             if self.live:
                 self.backend.ensure_hdcp_none()
-
             if not self.session.path("baseline.json").exists():
-                baseline_patch = self.backend.save_baseline(self.session, self.layout)
-            else:
-                baseline_patch = read_json(self.session.path("baseline.json"))
-
-            zero = zero_patch(baseline_patch)
-            anchor_patch = self.anchor_patch if self.anchor_patch is not None else zero
-            anchor_vec = np.asarray(
-                patch_to_channel_vector(anchor_patch, self.layout, allow_horizontal_gradient=allow_h),
-                dtype=np.float64,
-            )
-
+                self.backend.save_baseline(self.session, self.layout)
             loc_json_path = self.session.path("patterns", "locator.json")
             if loc_json_path.exists() and read_json(loc_json_path).get("layout_hash") == self.layout["hash"]:
                 locator_meta = read_json(loc_json_path)
             else:
                 locator_meta = generate_pattern_pack(self.layout, self.session.path("patterns"))
 
-            self._register_views(locator_meta, measure_pattern_name=measure_pattern)
-
             if self.dry_run:
-                meas = self._measure_all_views("dry-run", pattern_name=measure_pattern)
-                valid_mask = np.asarray(meas["valid"], dtype=bool)
-                err = np.asarray(meas["signed_channels"], dtype=np.float64)
-                ctrl = ZeroCrossingController.start(
-                    err,
-                    initial_power=initial_power,
-                    response_sign=np.ones_like(err),
-                    anchor=anchor_vec,
-                    total_bound=endpoint_bound,
-                    residual_bound=residual_bound,
-                    min_power=min_power,
-                    valid=valid_mask,
-                )
-                current = np.asarray(
-                    patch_to_channel_vector(
-                        snapshot_seams(self.backend.get_helios_state()),
-                        self.layout,
-                        allow_horizontal_gradient=allow_h,
-                    ),
-                    dtype=np.float64,
-                )
-                proposed, limited = ctrl.propose(current, active_mask=valid_mask)
-                report = {
-                    "mode": "dry_run",
-                    "live_writes": 0,
-                    "covered_seams": meas["merged"]["covered_seam_ids"],
-                    "uncovered_seams": meas["merged"]["uncovered_seam_ids"],
-                    "valid_seams": meas["merged"]["valid_seam_ids"],
-                    "body_rms": meas["merged"]["body_rms"],
-                    "endpoint_rms": meas["merged"]["endpoint_rms"],
-                    "all_rms": meas["merged"]["all_rms"],
-                    "proposed_next_positions": proposed.tolist(),
-                    "limited_channels": np.flatnonzero(limited).tolist(),
-                }
-                atomic_write_json(self.session.path("dry-run-report.json"), report)
-                self.session.event("dry_run_complete", all_rms=report["all_rms"])
-                return report
+                return self._dry_report(locator_meta, measure_pattern)
+            return self._run_seams(locator_meta, measure_pattern, passes, resume)
 
-            cal_path = self.session.path("response-calibration.json")
-            ctrl_path = self.session.path("controller.json")
-            defs = channel_definitions(self.layout, allow_horizontal_gradient=allow_h)
-
-            if resume and cal_path.exists() and ctrl_path.exists():
-                cal = read_json(cal_path)
-                controller = ZeroCrossingController.from_dict(read_json(ctrl_path))
-                completed = sorted(self.session.path("passes").glob("pass-*.json"))
-                start_step = len(completed) + 1
-                active_mask = np.asarray(cal["valid"], dtype=bool)
-                self.session.event("resumed", next_pass=start_step)
-            else:
-                if not patches_equal(snapshot_seams(self.backend.get_helios_state()), anchor_patch):
-                    self.backend.apply_patch(
-                        self.session,
-                        self.layout,
-                        anchor_patch,
-                        endpoint_bound=endpoint_bound,
-                        live=self.live,
-                        settle_seconds=settle_s,
-                    )
-                initial_meas = self._measure_all_views("cal-initial", pattern_name=measure_pattern)
-                active_mask = np.asarray(initial_meas["valid"], dtype=bool)
-                if self.exclude_seam_ids:
-                    for k, ch in enumerate(defs):
-                        if ch["seam_id"] in self.exclude_seam_ids:
-                            active_mask[k] = False
-                if not active_mask.any():
-                    raise EmpressError("No valid covered channels available for calibration (after exclusions)")
-
-                probe_const = np.zeros(len(defs), dtype=np.float64)
-                probe_diff = np.zeros(len(defs), dtype=np.float64)
-                for k, ch in enumerate(defs):
-                    if active_mask[k]:
-                        probe_const[k] = probe_amp
-                        probe_diff[k] = -probe_amp if ch["end"] == 1 else probe_amp
-
-                readings: dict[str, np.ndarray] = {}
-                for tag, delta in (
-                    ("const_pos", probe_const),
-                    ("const_neg", -probe_const),
-                    ("diff_pos", probe_diff),
-                    ("diff_neg", -probe_diff),
-                ):
-                    p = channel_vector_to_patch(
-                        zero,
-                        np.clip(anchor_vec + delta, -endpoint_bound, endpoint_bound),
-                        self.layout,
-                        allow_horizontal_gradient=allow_h,
-                    )
-                    self.backend.apply_patch(
-                        self.session,
-                        self.layout,
-                        p,
-                        endpoint_bound=endpoint_bound,
-                        live=self.live,
-                        settle_seconds=settle_s,
-                    )
-                    m = self._measure_all_views(f"cal-{tag}", pattern_name=measure_pattern)
-                    readings[tag] = np.asarray(m["signed_channels"], dtype=np.float64)
-
-                self.backend.apply_patch(
-                    self.session,
-                    self.layout,
-                    anchor_patch,
-                    endpoint_bound=endpoint_bound,
-                    live=self.live,
-                    settle_seconds=settle_s,
-                )
-                cal = compute_response_calibration(
-                    readings["const_pos"],
-                    readings["const_neg"],
-                    readings["diff_pos"],
-                    readings["diff_neg"],
-                    probe_amp=probe_amp,
-                    channel_defs=defs,
-                    active_mask=active_mask,
-                )
-                atomic_write_json(cal_path, cal)
-                if not np.all(np.asarray(cal["valid"], dtype=bool)[active_mask]):
-                    bad = np.flatnonzero(active_mask & ~np.asarray(cal["valid"], dtype=bool)).tolist()
-                    raise EmpressError(f"Unverified optical response sign on channels: {bad}")
-
-                controller = ZeroCrossingController.start(
-                    initial_meas["signed_channels"],
-                    initial_power=initial_power,
-                    response_sign=cal["response_sign"],
-                    anchor=anchor_vec,
-                    total_bound=endpoint_bound,
-                    residual_bound=residual_bound,
-                    min_power=min_power,
-                    valid=active_mask,
-                )
-                atomic_write_json(ctrl_path, controller.to_dict())
-                start_step = 1
-                self.session.event(
-                    "calibration_complete",
-                    active_channels=int(active_mask.sum()),
-                    initial_rms=initial_meas["merged"]["all_rms"],
-                )
-
-            pass_records: list[dict[str, Any]] = [
-                read_json(p) for p in sorted(self.session.path("passes").glob("pass-*.json"))
-            ]
-            for step in range(start_step, total_passes + 1):
-                current_patch = snapshot_seams(self.backend.get_helios_state())
-                current_vec = np.asarray(
-                    patch_to_channel_vector(current_patch, self.layout, allow_horizontal_gradient=allow_h),
-                    dtype=np.float64,
-                )
-                proposed_vec, limited = controller.propose(current_vec, active_mask=active_mask)
-                next_patch = channel_vector_to_patch(
-                    zero,
-                    proposed_vec,
-                    self.layout,
-                    allow_horizontal_gradient=allow_h,
-                )
-                applied_patch = self.backend.apply_patch(
-                    self.session,
-                    self.layout,
-                    next_patch,
-                    endpoint_bound=endpoint_bound,
-                    live=self.live,
-                    settle_seconds=settle_s,
-                )
-                actual_vec = np.asarray(
-                    patch_to_channel_vector(applied_patch, self.layout, allow_horizontal_gradient=allow_h),
-                    dtype=np.float64,
-                )
-                meas = self._measure_all_views(f"pass-{step:02d}", pattern_name=measure_pattern)
-                err = np.asarray(meas["signed_channels"], dtype=np.float64)
-                obs_valid = active_mask & np.asarray(meas["valid"], dtype=bool)
-                crossed, eff_valid = controller.observe(
-                    err,
-                    valid=obs_valid,
-                    repeats=meas["repeat_channels"],
-                )
-                uncertain = np.flatnonzero(obs_valid & ~eff_valid).tolist()
-
-                record = {
-                    "step": step,
-                    "current": current_vec.tolist(),
-                    "proposed": proposed_vec.tolist(),
-                    "actual": actual_vec.tolist(),
-                    "limited_channels": np.flatnonzero(limited).tolist(),
-                    "signed_errors": err.tolist(),
-                    "valid": eff_valid.tolist(),
-                    "crossed": crossed.tolist(),
-                    "uncertain_channels": uncertain,
-                    "body_rms": meas["merged"]["body_rms"],
-                    "endpoint_rms": meas["merged"]["endpoint_rms"],
-                    "all_rms": meas["merged"]["all_rms"],
-                    "controller": controller.to_dict(),
-                }
-                atomic_write_json(self.session.path("passes", f"pass-{step:02d}.json"), record)
-                atomic_write_json(ctrl_path, controller.to_dict())
-                atomic_write_json(self.session.path("automatic-eye-seams.json"), applied_patch)
-                pass_records.append(record)
-
-                self.session.event(
-                    "pass_complete",
-                    step=step,
-                    all_rms=record["all_rms"],
-                    body_rms=record["body_rms"],
-                    endpoint_rms=record["endpoint_rms"],
-                    crossings=int(crossed.sum()),
-                    uncertain=len(uncertain),
-                )
-                if controller.converged(active_mask=active_mask):
-                    self.session.event("converged", step=step, all_rms=record["all_rms"])
-                    break
-
-            final_seams = snapshot_seams(self.backend.get_helios_state())
-            atomic_write_json(self.session.path("automatic-eye-seams.json"), final_seams)
-            summary = {
-                "passes_completed": len(pass_records),
-                "initial_all_rms": read_json(self.session.path("measurements", "cal-initial.json"))["merged"]["all_rms"],
-                "final_all_rms": pass_records[-1]["all_rms"] if pass_records else None,
-                "final_body_rms": pass_records[-1]["body_rms"] if pass_records else None,
-                "final_endpoint_rms": pass_records[-1]["endpoint_rms"] if pass_records else None,
-                "total_crossings": int(controller.crossings.sum()),
-                "active_channels": int(active_mask.sum()),
-                "covered_seams": sorted({sid for sc in self.view_scorers.values() for sid in sc.covered_seam_ids}),
-                "solved_seams": sorted({ch["seam_id"] for k, ch in enumerate(defs) if active_mask[k]}),
-                "excluded_seams": sorted(self.exclude_seam_ids),
+    def _dry_report(self, locator: dict[str, Any], pattern: str) -> dict[str, Any]:
+        covered: set[str] = set()
+        scores: dict[str, dict[str, float]] = {}
+        frames = int(self.ctrl_cfg.get("capture_frames", 30))
+        for view in self.views:
+            name = str(view["name"])
+            scorer = self._configure_view(view, locator, pattern)
+            covered.update(scorer.grids)
+            rgb = self._capture_clean(name, frames)
+            scores[name] = {
+                sid: result["score"] for sid in scorer.grids
+                if (result := scorer.score(rgb, self.view_blacks[name], sid))["valid"]
             }
-            atomic_write_json(self.session.path("summary.json"), summary)
-            return summary
+            self._save_preview(self.session.path("captures", f"dry-run-{name}-eye.png"), rgb)
+        report = {
+            "mode": "dry_run",
+            "live_writes": 0,
+            "covered_seams": sorted(covered),
+            "uncovered_seams": sorted({s["id"] for s in self.layout["seams"]} - covered),
+            "valid_seams": sorted({sid for view in scores.values() for sid in view}),
+            "scores_by_view": scores,
+        }
+        atomic_write_json(self.session.path("dry-run-report.json"), report)
+        return report
+
+    def _write(self, patch: dict[str, Any]) -> dict[str, Any]:
+        return self.backend.apply_patch(
+            self.session, self.layout, patch,
+            endpoint_bound=float(self.ctrl_cfg.get("endpoint_bound", 0.15)),
+            live=self.live,
+            settle_seconds=float(self.ctrl_cfg.get("settle_seconds", 0.6)),
+        )
+
+    def _reading(self, view: str, scorer: DenseEyeScorer, sid: str, label: str) -> SeamReading | None:
+        captures = []
+        frames = int(self.ctrl_cfg.get("capture_frames", 30))
+        repeats = max(2, int(self.ctrl_cfg.get("repeats", 2)))
+        lighting_limit = float(self.ctrl_cfg.get("max_brightness_drift", 0.05))
+        for attempt in range(2):
+            captures.clear()
+            for _ in range(repeats):
+                try:
+                    rgb = self._capture_clean(view, frames, brightness_limit=lighting_limit)
+                except UnstableCapture:
+                    captures.append({"valid": False, "reason": "unstable_capture"})
+                    break
+                captures.append(scorer.score(rgb, self.view_blacks[view], sid))
+            if all(capture["valid"] for capture in captures):
+                values = np.array([capture["score"] for capture in captures])
+                variation = float(np.ptp(values))
+                if variation <= float(self.ctrl_cfg.get("max_repeat_variation", 0.02)):
+                    score = float(np.median(values))
+                    atomic_write_json(self.session.path("measurements", f"{label}.json"), {
+                        "view": view, "seam": sid, "score": score, "variation": variation,
+                        "captures": captures,
+                    })
+                    return SeamReading(score, variation)
+            self.session.event("seam_measurement_retake", view=view, seam=sid, attempt=attempt)
+        atomic_write_json(self.session.path("measurements", f"{label}.json"), {
+            "view": view, "seam": sid, "captures": captures, "valid": False,
+        })
+        return None
+
+    def _configure_view(self, view: dict[str, Any], locator: dict[str, Any], pattern: str) -> DenseEyeScorer:
+        self.view_maps.clear()
+        self.view_blacks.clear()
+        self.view_refs.clear()
+        name = self._prepare_view(view, locator, pattern)
+        return DenseEyeScorer(self.view_maps[name], self.layout)
+
+    def _tune_one(
+        self, view: str, scorer: DenseEyeScorer, seam: dict[str, Any], limit: int, label: str,
+    ) -> dict[str, Any]:
+        sid = seam["id"]
+        trial = SeamTrial(self.session, self.backend.get_helios_state, self._write)
+        initial = self._reading(view, scorer, sid, f"{label}-initial")
+        if initial is None:
+            return {"status": "deferred", "reason": "invalid_initial_reading"}
+        values = [v for edge in get_seam_endpoints(trial.original, seam) for v in edge]
+        bound = float(self.ctrl_cfg.get("endpoint_bound", 0.15))
+        residual = float(self.ctrl_cfg.get("residual_bound", bound))
+        low, high = max(-residual, -bound - min(values)), min(residual, bound - max(values))
+        trial_count = 0
+        readings: dict[float | None, SeamReading] = {0.0: initial}
+
+        def measure(offset: float | None) -> SeamReading | None:
+            nonlocal trial_count
+            trial_count += 1
+            trial.apply(offset_seam(trial.original, seam, offset))
+            reading = self._reading(view, scorer, sid, f"{label}-try-{trial_count:03d}")
+            if reading is not None:
+                readings[offset] = reading
+            return reading
+
+        target = float(self.ctrl_cfg.get("target_contrast", 0.0))
+        floor = float(self.ctrl_cfg.get("min_score_improvement", 0.001))
+        try:
+            if low > high or not low <= 0 <= high:
+                low = high = 0.0
+            # Zero is a separate candidate even when a manual endpoint is outside trial bounds.
+            offset, improved = tune_seam(
+                initial, measure, low=low, high=high,
+                probe=float(self.ctrl_cfg.get("probe_amp", 0.04)),
+                resolution=float(self.ctrl_cfg.get("min_power", 0.0025)),
+                trial_limit=limit,
+                target=target, noise_floor=floor,
+                test_zero=not patches_equal(trial.original, offset_seam(trial.original, seam, None)),
+            )
+            best = trial.original if not improved else offset_seam(trial.original, seam, offset)
+            best_reading = readings[offset]
+            if self.anchor_patch is not None:
+                candidate = copy.deepcopy(trial.original)
+                for rid, mid, side in seam["edges"]:
+                    rdata = self.anchor_patch["dev"]["receivers"][str(rid)]["ldms"][str(mid)]["seams"]
+                    fields = candidate["dev"]["receivers"][str(rid)]["ldms"][str(mid)]["seams"]
+                    fields.update({side: rdata[side], side + "d": rdata[side + "d"]})
+                if max(abs(v) for edge in get_seam_endpoints(candidate, seam) for v in edge) <= bound:
+                    trial.apply(candidate)
+                    anchor_reading = self._reading(view, scorer, sid, f"{label}-anchor")
+                    if anchor_reading and abs(best_reading.score - target) - abs(anchor_reading.score - target) > max(
+                        floor, best_reading.variation, anchor_reading.variation,
+                    ):
+                        best, best_reading, improved = candidate, anchor_reading, True
+                        offset = "anchor"
+            trial.accept(best)
+        finally:
+            trial.recover()
+        return {
+            "status": "improved" if improved else "already_acceptable" if abs(initial.score - target)
+            <= max(floor, initial.variation) else "unchanged",
+            "offset": offset, "trials": trial_count,
+            "initial_score": initial.score, "score": best_reading.score,
+        }
+
+    def _run_seams(
+        self, locator: dict[str, Any], pattern: str, passes: int | None, resume: bool,
+    ) -> dict[str, Any]:
+        key = self.session.path("seam-progress.json")
+        SeamTrial(self.session, self.backend.get_helios_state, self._write).recover()
+        expected_path = self.session.path("expected.json")
+        current = snapshot_seams(self.backend.get_helios_state())
+        if expected_path.exists() and not patches_equal(current, read_json(expected_path)):
+            raise EmpressError("External seam changes detected; use a fresh session for the changed wall")
+        if self.anchor_patch is not None and flatten_patch(self.anchor_patch).keys() != flatten_patch(current).keys():
+            raise EmpressError("Anchor patch inventory does not match HELIOS")
+        if resume and self.session.path("controller.json").exists() and not key.exists():
+            raise EmpressError("Legacy pass-based sessions require a new session with this workflow")
+        if key.exists() and not resume:
+            raise EmpressError("Seam progress already exists; use --resume or a new session")
+        limit = int(passes if passes is not None else self.ctrl_cfg.get("passes", 12))
+        if limit < 2:
+            raise EmpressError("At least two trials per seam are required")
+        results = read_json(key) if key.exists() else {}
+        covered = set()
+        for view in self.views:
+            name = str(view["name"])
+            scorer = self._configure_view(view, locator, pattern)
+            covered.update(scorer.grids)
+            for seam in self.layout["seams"]:
+                sid = seam["id"]
+                if sid not in scorer.grids or sid in self.exclude_seam_ids or sid in results:
+                    continue
+                for attempt in range(2):
+                    try:
+                        result = self._tune_one(name, scorer, seam, limit, f"{name}-{sid}-{attempt}")
+                        break
+                    except CaptureConditionsChanged:
+                        result = {"status": "deferred", "reason": "unstable_lighting"}
+                        scorer = self._configure_view(view, locator, pattern)
+                results[sid] = {"view": name, **result}
+                atomic_write_json(key, results)
+        final_seams = snapshot_seams(self.backend.get_helios_state())
+        atomic_write_json(self.session.path("automatic-eye-seams.json"), final_seams)
+        summary = {
+            "results": results,
+            "covered_seams": sorted(covered),
+            "solved_seams": sorted(sid for sid, result in results.items()
+                                  if result["status"] in {"improved", "already_acceptable"}),
+            "excluded_seams": sorted(self.exclude_seam_ids),
+        }
+        atomic_write_json(self.session.path("summary.json"), summary)
+        return summary

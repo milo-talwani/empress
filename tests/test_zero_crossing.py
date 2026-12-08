@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import unittest
 
+from empress.zero_crossing import SeamReading, tune_seam
+
 import numpy as np
 
 from empress.zero_crossing import ZeroCrossingController, compute_response_calibration
@@ -81,6 +83,38 @@ class ZeroCrossingTests(unittest.TestCase):
         self.assertTrue(all(cal["valid"]))
         self.assertEqual(cal["response_sign"], [1.0, 1.0, 1.0])
         np.testing.assert_allclose(cal["own_gain"], [0.3, 0.3, 0.3], atol=1e-6)
+
+
+    def test_seam_search_tests_both_directions_and_keeps_best_verified_trial(self) -> None:
+        tried = []
+        def measure(offset):
+            tried.append(offset)
+            if offset is None:
+                return SeamReading(0.05, 0.001)
+            if offset > 0:
+                return None
+            return SeamReading(0.023 + offset * 0.5, 0.0001)
+
+        offset, improved = tune_seam(
+            SeamReading(0.023, 0.0001), measure, low=-0.15, high=0.15,
+            probe=0.04, resolution=0.001, trial_limit=12,
+            target=0.0, noise_floor=0.0003, test_zero=True,
+        )
+        self.assertEqual(tried[:3], [-0.04, 0.04, None])
+        self.assertTrue(improved)
+        self.assertAlmostEqual(offset, -0.046, delta=0.001)
+
+    def test_zero_candidate_has_to_improve_current_setting(self) -> None:
+        for zero_score, expected in ((0.0098, 0.0), (0.001, None)):
+            with self.subTest(zero_score=zero_score):
+                offset, improved = tune_seam(
+                    SeamReading(0.01, 0.0001),
+                    lambda offset: SeamReading(zero_score, 0.0001) if offset is None else None,
+                    low=-0.15, high=0.15, probe=0.04, resolution=0.001, trial_limit=5,
+                    target=0.0, noise_floor=0.001, test_zero=True,
+                )
+                self.assertEqual(offset, expected)
+                self.assertEqual(improved, expected is None)
 
 
 if __name__ == "__main__":

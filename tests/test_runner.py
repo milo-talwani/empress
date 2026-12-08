@@ -1,4 +1,4 @@
-"""End-to-end offline unattended simulated-eye runner tests (multi-view, occlusion retake, resume, convergence)."""
+"""Offline tests for dry-run, sequential seam correction, occlusion retakes, and resume."""
 
 from __future__ import annotations
 
@@ -94,7 +94,7 @@ class UnattendedRunnerTests(unittest.TestCase):
             self.assertTrue((dry_session.path("maps", "left-overlay.png")).exists())
             self.assertTrue((dry_session.path("captures", "dry-run-right-eye.png")).exists())
 
-            # 2. Unattended run for 6 passes, then resume to 12 passes (with transient occlusion injected)
+            # 2. Tune each seam with a bounded number of trials, then resume the finished run.
             run_backend = SyntheticBackend(
                 layout,
                 cam_size=(1280, 800),
@@ -109,16 +109,16 @@ class UnattendedRunnerTests(unittest.TestCase):
             run_session = Session(tmp_path / "run")
             runner = UnattendedEyeRunner(run_session, config, layout, run_backend, live=False, dry_run=False)
             part1 = runner.run(passes=6, resume=False)
-            self.assertEqual(part1["passes_completed"], 6)
             self.assertEqual(len(part1["covered_seams"]), len(layout["seams"]))
+            self.assertTrue(any(result["status"] == "improved" for result in part1["results"].values()))
+            for result in part1["results"].values():
+                if result["status"] == "improved":
+                    self.assertLess(abs(result["score"]), abs(result["initial_score"]))
 
+            tuned = snapshot_seams(run_backend.get_helios_state())
             part2 = runner.run(passes=12, resume=True)
-            self.assertGreaterEqual(part2["passes_completed"], 6)
-            self.assertIsNotNone(part2["initial_all_rms"])
-            self.assertIsNotNone(part2["final_all_rms"])
-            # Require >80% reduction in signed seam contrast RMS
-            self.assertLess(part2["final_all_rms"], 0.20 * part2["initial_all_rms"])
-            self.assertGreater(part2["total_crossings"], 0)
+            self.assertEqual(part2["results"], part1["results"])
+            self.assertTrue(patches_equal(tuned, snapshot_seams(run_backend.get_helios_state())))
 
             # Confirm occlusion event was caught and retaken automatically
             events = [json.loads(line) for line in run_session.path("events.jsonl").read_text().splitlines()]

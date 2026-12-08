@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, Callable
 
 import numpy as np
 
@@ -207,3 +207,77 @@ def compute_response_calibration(
         "valid": valid.tolist(),
         "response_sign": signs.tolist(),
     }
+
+
+@dataclass(frozen=True)
+class SeamReading:
+    score: float
+    variation: float
+
+
+def tune_seam(
+    initial: SeamReading,
+    measure: Callable[[float | None], SeamReading | None],
+    *,
+    low: float,
+    high: float,
+    probe: float,
+    resolution: float,
+    trial_limit: int,
+    target: float,
+    noise_floor: float,
+    test_zero: bool,
+) -> tuple[float | None, bool]:
+    """Find the best measured offset; None is an explicit zeroed-seam candidate."""
+    best_offset: float | None = 0.0
+    best = initial
+    measured: dict[float | None, SeamReading | None] = {0.0: initial}
+    if abs(initial.score - target) <= max(noise_floor, initial.variation):
+        return best_offset, True
+
+    def evaluate(offset: float | None) -> None:
+        nonlocal best_offset, best
+        if offset in measured or len(measured) > trial_limit:
+            return
+        reading = measure(offset)
+        measured[offset] = reading
+        if reading is None:
+            return
+        margin = max(noise_floor, best.variation, reading.variation)
+        if abs(best.score - target) - abs(reading.score - target) > margin:
+            best_offset, best = offset, reading
+
+    direction = -1 if initial.score > target else 1
+    probes = [round(min(high, max(low, direction * step)), 5) for step in (probe, -probe)]
+    for offset in probes:
+        evaluate(offset)
+    if test_zero:
+        evaluate(None)
+
+    while len(measured) <= trial_limit:
+        samples = sorted((x, val) for x, val in measured.items() if x is not None and val is not None)
+        if len(samples) < 2 or abs(best.score - target) <= max(noise_floor, best.variation):
+            break
+        pairs = list(zip(samples, samples[1:]))
+        brackets = [
+            pair for pair in pairs
+            if (pair[0][1].score - target) * (pair[1][1].score - target) < 0
+        ]
+        if brackets:
+            (x0, _), (x1, _) = min(brackets, key=lambda pair: pair[1][0] - pair[0][0])
+            if x1 - x0 <= resolution:
+                break
+            proposed = (x0 + x1) / 2
+        else:
+            x, nearest = min(samples, key=lambda sample: abs(sample[1].score - target))
+            other_x, other = min((s for s in samples if s[0] != x), key=lambda s: abs(s[0] - x))
+            if abs(other.score - nearest.score) <= max(noise_floor, nearest.variation, other.variation):
+                break
+            estimated = (target - nearest.score) * (other_x - x) / (other.score - nearest.score)
+            max_step = max(probe, abs(other_x - x))
+            proposed = x + max(-max_step, min(max_step, estimated))
+        offset = round(min(high, max(low, proposed)), 5)
+        if any(abs(offset - x) < resolution for x in measured if x is not None):
+            break
+        evaluate(offset)
+    return best_offset, best_offset != 0.0
