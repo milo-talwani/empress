@@ -143,5 +143,22 @@ class EyeScorerTests(unittest.TestCase):
         self.assertLess(trial["score"], reference["score"] - 0.02)
 
 
+    def test_two_widths_reject_a_bright_core_with_dark_shoulders(self):
+        layout = build_layout_4x2()
+        width, height = layout["width"], layout["height"]
+        mapping = {
+            "layout_hash": layout["hash"], "image_shape": [height, width],
+            "width": width, "height": height, "kind": "homography",
+            "homography": np.eye(3).tolist(), "hull": [[0, 0], [383, 0], [383, 383], [0, 383]],
+        }
+        seam = next(s for s in layout["seams"] if s["axis"] == "v" and s["pos"] == 96)
+        image = np.full((height, width), 120.0, np.float32)
+        image[:, 93:99] += 5
+        image[:, [92, 99]] -= 60
+        result = DenseEyeScorer(mapping, layout).score(image, np.zeros_like(image), seam["id"])
+        self.assertFalse(result["valid"])
+        self.assertEqual(result["reason"], "width_disagreement")
+
+
 if __name__ == "__main__":
     unittest.main()

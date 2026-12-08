@@ -54,3 +54,29 @@ names for gain and other manual values. Per-view `ptz` settings can override foc
 `exposure_time_abs`, gain, and `white_balance_temp`. The camera settings are checked after opening
 the stream. Resume with the same layout, view settings, and seam selection. Start a new session
 when switching from the prior pass-based workflow.
+
+## Automatic focus and operator review
+
+`run-eye --live` automatically tests nearby focus settings at each new view when
+`camera.auto_defocus` is enabled. It uses the UVC focus control, a gray field, and a temporary
+one-seam HELIOS probe. The probe is restored after every trial. The runner picks the focus with
+the lowest in-tile texture among settings that reliably detect the probe at both strip widths.
+Use `camera.defocus_offsets` to tune the search around sharp focus, or `ptz.sharp_focus` for a
+known sharp starting point. Set `camera.auto_defocus=false` for an explicitly fixed-focus setup.
+`dry-run` uses the current or configured focus and performs no seam probes.
+
+Run the same command with `--review` in an interactive terminal to review focus and seam
+proposals per view. Enter accepts the proposed choices, `skip ID` skips a seam, `show ID`
+shows its two settings in succession, and `set ID OFFSET` overrides the brightness offset.
+Offsets are relative to the current HELIOS setting. The runner checks both settings again on
+the live wall before retaining any change. Automatic mode reports unresolved decisions in the
+session's review queue. Use a fresh session when switching modes.
+
+`control.check_geometry` enables the optional sharp-frame vertical-spacing check. It is used
+only where the camera resolves the emitter positions with enough confidence. To try the
+optional gray-ramp calibration, set `control.calibrate_tone=true`. Validate it on your wall before
+making it your default; it assumes the configured `control.tone_gamma` describes your display.
+`control.save_trial_captures=true` preserves frames for offline diagnosis. Both modes always
+take fresh measurements after a HELIOS write. To compare scorers offline, run `measure-eye` on
+a saved trial NPZ and its map under `maps/visits/`, once with `--dense` and once without.
+The trial's measurement JSON includes the matching registration ID.

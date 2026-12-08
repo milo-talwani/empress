@@ -294,10 +294,10 @@ class UVCController:
 
     @property
     def available(self) -> bool:
-        return bool(self.tool)
+        return self.tool is not None and shutil.which(self.tool) is not None
 
     def _call(self, *args: str) -> str:
-        if not self.tool:
+        if not self.available:
             raise EmpressError(
                 "uvc-util binary not found; configure camera.uvc_util or position camera manually"
             )
@@ -330,6 +330,28 @@ class UVCController:
             except EmpressError as exc:
                 out[ctrl] = f"error: {exc}"
         return out
+
+    def find_sharp_focus(self) -> int:
+        """Let autofocus settle at the current zoom, then lock the lens again."""
+        self.set("auto-focus", "true")
+        try:
+            previous = None
+            stable = 0
+            for _ in range(10):
+                value = int(self.get("focus-abs"))
+                stable = stable + 1 if previous is not None and abs(value - previous) <= 1 else 0
+                if stable >= 3:
+                    return value
+                previous = value
+                time.sleep(0.35)
+            raise EmpressError("Autofocus did not settle")
+        finally:
+            self.set("auto-focus", "false")
+
+    def set_focus(self, value: int) -> None:
+        actual = int(self.set("focus-abs", value))
+        if actual != value:
+            raise EmpressError(f"Focus readback {actual} differs from requested {value}")
 
     def lock_capture_controls(self, configured: dict[str, Any]) -> None:
         """Set configured controls after opening the stream and verify readable manual modes."""

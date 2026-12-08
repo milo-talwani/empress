@@ -17,7 +17,7 @@ from PIL import Image
 from .broadcaster import serve_forever
 from .camera import UVCController, UVCStream, enumerate_avfoundation_video
 from .canvas import build_canvas_transport
-from .eye_scorer import EyeScorer, bands_to_signed_channels, render_eye_overlay
+from .eye_scorer import DenseEyeScorer, EyeScorer, bands_to_signed_channels, render_eye_overlay
 from .helios import HeliosClient, apply_patch, ensure_hdcp_none, inspect_hdmi_hdcp, save_baseline
 from .layout import candidate_layout_from_helios, normalize_layout, verify_inventory
 from .patches import patches_equal, snapshot_seams
@@ -30,7 +30,8 @@ from .session import EmpressError, Session, atomic_write_json, read_json
 def _load_image(path: str | Path) -> np.ndarray:
     p = Path(path)
     if p.suffix == ".npz":
-        return np.load(p)["mean"]
+        with np.load(p) as capture:
+            return capture["mean" if "mean" in capture else "image"]
     return np.asarray(Image.open(p).convert("RGB"), dtype=np.float32)
 
 
@@ -154,6 +155,26 @@ def cmd_measure_eye(args: argparse.Namespace) -> None:
     mapping = read_json(args.map)
     rgb = _load_image(args.image)
     black_rgb = _load_image(args.black_image) if args.black_image else None
+    if black_rgb is None and Path(args.image).suffix == ".npz":
+        with np.load(args.image) as capture:
+            if "black" in capture:
+                black_rgb = capture["black"]
+    if args.dense:
+        if args.overlay:
+            raise EmpressError("--overlay is available with the original scorer")
+        if black_rgb is None:
+            raise EmpressError("Dense replay requires --black-image or a trial capture containing black")
+        tone = read_json(args.tone_curve) if args.tone_curve else None
+        scorer = DenseEyeScorer(mapping, layout, tone_curve=tone)
+        result = {
+            "seams": {seam["id"]: scorer.score(rgb, black_rgb, seam["id"]) for seam in layout["seams"]},
+            "output": str(args.output),
+        }
+        atomic_write_json(args.output, result)
+        _emit({"output": str(args.output), "valid_seams": sum(s["valid"] for s in result["seams"].values())})
+        return
+    if args.tone_curve:
+        raise EmpressError("--tone-curve requires --dense")
     scorer = EyeScorer(mapping, layout)
     score_res = scorer.score(rgb, black_rgb=black_rgb)
     err, valid, defs = bands_to_signed_channels(score_res, layout)
@@ -181,12 +202,42 @@ def cmd_measure_eye(args: argparse.Namespace) -> None:
     )
 
 
+def _review_prompt(report: dict[str, Any]) -> str:
+    """One focus decision and one proposal review per view, on the operator terminal."""
+    stage = report["stage"]
+    if stage == "focus":
+        print(f"Focus candidates for {report['view']}", file=sys.stderr)
+        for option in report["options"]:
+            if option["valid"]:
+                print(f"  {option['focus']}: texture {option['texture']:.4f}, "
+                      f"probe response {option['signal']:+.4f}", file=sys.stderr)
+        print(f"Selected focus {report['selected']}. Enter to accept, a tested focus to override, or skip.",
+              file=sys.stderr)
+    elif stage == "preview":
+        print(f"Seam {report['seam']}, {report['setting']} setting is on the wall. Press Enter.",
+              file=sys.stderr)
+    else:
+        print(f"Seam proposals for {report['view']}", file=sys.stderr)
+        for sid, result in report["proposals"].items():
+            print(f"  {sid}: {result.get('initial_score', 0):+.4f} → {result.get('score', 0):+.4f}"
+                  f" (offset {result.get('offset')}, {result.get('comparisons', {})})", file=sys.stderr)
+        print("Enter to accept, 'skip' to decline all, 'skip ID', 'show ID', 'set ID OFFSET', or 'stop'.",
+              file=sys.stderr)
+    try:
+        return input()
+    except EOFError as exc:
+        raise EmpressError("Review requires an operator terminal") from exc
+
+
 def _run_runner(args: argparse.Namespace, dry_run: bool) -> None:
     if not args.live and not args.synthetic:
         raise EmpressError("Specify either --live or --synthetic")
     if args.live and args.synthetic:
         raise EmpressError("Choose only one of --live or --synthetic")
     cfg = read_json(args.config)
+    review = bool(getattr(args, "review", False))
+    if review and not sys.stdin.isatty():
+        raise EmpressError("--review requires an interactive terminal")
     layout = normalize_layout(read_json(args.layout))
     session = Session(args.session)
     anchor_patch = read_json(args.anchor_patch) if getattr(args, "anchor_patch", None) else None
@@ -207,6 +258,7 @@ def _run_runner(args: argparse.Namespace, dry_run: bool) -> None:
             anchor_patch=anchor_patch,
             exclude_seam_ids=exclude_seam_ids,
             only_seam_ids=set(getattr(args, "only_seam", []) or []),
+            review=_review_prompt if review else None,
         )
         res = runner.run(passes=getattr(args, "passes", None), resume=getattr(args, "resume", False))
         _emit(res)
@@ -417,6 +469,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--black-image")
     p.add_argument("--output", required=True)
     p.add_argument("--overlay")
+    p.add_argument("--dense", action="store_true", help="Replay with the live two-width scorer")
+    p.add_argument("--tone-curve", help="Optional live tone calibration JSON for dense replay")
     p.set_defaults(func=cmd_measure_eye)
 
     p = sub.add_parser("dry-run", help="Register + measure simulated eye + preview step with zero HELIOS writes")
@@ -428,7 +482,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--synthetic", action="store_true")
     p.set_defaults(func=cmd_dry_run)
 
-    p = sub.add_parser("run-eye", help="Run unattended closed-loop simulated-eye correction")
+    p = sub.add_parser("run-eye", help="Run automatic or operator-reviewed seam correction")
     p.add_argument("--session", required=True)
     p.add_argument("--config", required=True)
     p.add_argument("--layout", required=True)
@@ -439,6 +493,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--only-seam", action="append", default=[], metavar="ID",
                    help="Restrict seam writes to this seam ID; repeat for multiple seams")
     p.add_argument("--resume", action="store_true")
+    p.add_argument("--review", action="store_true", help="Review focus and correction proposals at each view")
     p.add_argument("--live", action="store_true")
     p.add_argument("--synthetic", action="store_true")
     p.set_defaults(func=cmd_run_eye)

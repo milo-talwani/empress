@@ -6,17 +6,18 @@ import copy
 import re
 import time
 from pathlib import Path
-from typing import Any, Protocol
+from typing import Any, Callable, Protocol
 
 import cv2
 import numpy as np
-from PIL import Image
+from PIL import Image, ImageDraw
 
 from .camera import UVCController, UVCStream
 from .canvas import build_canvas_transport
 from .eye_scorer import (
     DenseEyeScorer,
     detect_occlusion,
+    to_luminance,
 )
 from .helios import HeliosClient, apply_patch, ensure_hdcp_none, save_baseline
 from .layout import verify_inventory
@@ -28,8 +29,9 @@ from .patches import (
     patches_equal,
     snapshot_seams,
 )
-from .patterns import generate_pattern_pack
-from .registration import register_locator, render_registration_overlay
+from .optics import fit_tone_curve, focus_texture, vertical_gap
+from .patterns import generate_pattern_pack, generate_uniform_pattern
+from .registration import project_points, register_locator, render_registration_overlay
 from .seam_trial import SeamTrial
 from .session import EmpressError, Session, atomic_write_json, read_json, sha256_json
 from .zero_crossing import SeamReading, tune_seam
@@ -52,6 +54,8 @@ class Backend(Protocol):
     ) -> dict[str, Any]: ...
     def apply_camera_view(self, ptz: dict[str, Any] | None) -> dict[str, Any] | None: ...
     def camera_snapshot(self) -> dict[str, Any]: ...
+    def find_sharp_focus(self) -> int: ...
+    def set_measurement_focus(self, value: int) -> None: ...
     def show_pattern(self, name: str, png_path: Path) -> dict[str, Any]: ...
     def capture(self, mode: str, frames: int, view_name: str) -> tuple[np.ndarray, dict[str, Any]]: ...
     def close(self) -> None: ...
@@ -118,6 +122,13 @@ class LiveBackend:
 
     def camera_snapshot(self) -> dict[str, Any]:
         return self.uvc.snapshot()
+
+    def find_sharp_focus(self) -> int:
+        return self.uvc.find_sharp_focus()
+
+    def set_measurement_focus(self, value: int) -> None:
+        self.uvc.set_focus(value)
+        self._view_controls["focus-abs"] = value
 
     def show_pattern(self, name: str, png_path: Path) -> dict[str, Any]:
         return self.canvas.show(png_path)
@@ -279,6 +290,12 @@ class SyntheticBackend:
     def camera_snapshot(self) -> dict[str, Any]:
         return {"synthetic": True, "view": self._current_view}
 
+    def find_sharp_focus(self) -> int:
+        return 2000
+
+    def set_measurement_focus(self, value: int) -> None:
+        self.measurement_focus = value
+
     def show_pattern(self, name: str, png_path: Path) -> dict[str, Any]:
         self._active_pattern_name = name
         self._active_pattern = np.asarray(Image.open(png_path).convert("RGB"), dtype=np.float32)
@@ -360,6 +377,10 @@ class CaptureConditionsChanged(EmpressError):
     """Measurements in a candidate comparison no longer share the same conditions."""
 
 
+class FocusUnavailable(EmpressError):
+    """A pose has no focus setting with a verified optical response."""
+
+
 class UnattendedEyeRunner:
     """Orchestrates dry-run or unattended closed-loop simulated-eye seam correction."""
 
@@ -374,6 +395,7 @@ class UnattendedEyeRunner:
         anchor_patch: dict[str, Any] | None = None,
         exclude_seam_ids: set[str] | None = None,
         only_seam_ids: set[str] | None = None,
+        review: Callable[[dict[str, Any]], str] | None = None,
     ) -> None:
         self.session = session
         self.config = config
@@ -381,6 +403,10 @@ class UnattendedEyeRunner:
         self.backend = backend
         self.live = bool(live)
         self.dry_run = bool(dry_run)
+        self.review = review
+        self.focus_by_view: dict[str, int] = {}
+        self.geometry: dict[str, dict[str, float]] = {}
+        self.tone_by_view: dict[str, dict[str, list[float]]] = {}
         self.anchor_patch = anchor_patch
         self.exclude_seam_ids = {str(s) for s in (exclude_seam_ids or ())}
         if only_seam_ids:
@@ -444,21 +470,51 @@ class UnattendedEyeRunner:
             return rgb
         raise UnstableCapture(f"Persistent motion or occlusion on view {view_name!r}")
 
+    def _pattern_capture(self, view: str, pattern: str) -> np.ndarray:
+        self.backend.show_pattern(pattern, self.session.path("patterns", f"{pattern}.png"))
+        if self.live:
+            time.sleep(float(self.ctrl_cfg.get("pattern_settle_seconds", 1.2)))
+        return self._capture_clean(view, int(self.ctrl_cfg.get("capture_frames", 30)), check_occlusion=False)
+
+    @staticmethod
+    def _wall_level(rgb: np.ndarray, mapping: dict[str, Any]) -> float:
+        hull = project_points(mapping, mapping["hull"])
+        h, w = rgb.shape[:2]
+        thumb = cv2.resize(rgb, (160, 90), interpolation=cv2.INTER_AREA)
+        mask = np.zeros((90, 160), np.uint8)
+        cv2.fillConvexPoly(mask, np.round(hull * [160 / w, 90 / h]).astype(np.int32), 1)
+        if not mask.any():
+            raise EmpressError("Registered wall is outside the camera image")
+        return float(np.median(to_luminance(thumb)[mask > 0]))
+
+    def _capture_pose(
+        self, name: str, locator: dict[str, Any], pattern: str,
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray, dict[str, Any]]:
+        black = self._pattern_capture(name, "black")
+        markers = self._pattern_capture(name, "locator")
+        try:
+            mapping = register_locator(markers, locator, black_rgb=black)
+        except EmpressError as exc:
+            raise UnstableCapture(f"Cannot register locator in {name}: {exc}") from exc
+        gray = self._pattern_capture(name, pattern)
+        if self._wall_level(black, mapping) > float(self.ctrl_cfg.get("max_black_level", 45)):
+            raise UnstableCapture("Black pattern is too bright in the registered wall")
+        if self._wall_level(gray, mapping) - self._wall_level(black, mapping) < 20:
+            raise UnstableCapture("Gray pattern is too dark relative to black in the registered wall")
+        return black, markers, gray, mapping
+
     def _prepare_view(
         self, view: dict[str, Any], locator_meta: dict[str, Any], measure_pattern_name: str,
     ) -> str:
-        patterns_dir = self.session.path("patterns")
-        frames = int(self.ctrl_cfg.get("capture_frames", 30))
         vname = str(view["name"])
         self.backend.apply_camera_view(view.get("ptz"))
-        self.backend.show_pattern("black", patterns_dir / "black.png")
-        black_rgb = self._capture_clean(vname, frames, check_occlusion=False)
+        if vname in self.focus_by_view:
+            self.backend.set_measurement_focus(self.focus_by_view[vname])
+        elif bool(self.cam_cfg.get("auto_defocus", self.live)) and not self.dry_run:
+            self._select_focus(view, locator_meta, measure_pattern_name)
+        black_rgb, loc_rgb, ref_rgb, mapping = self._capture_pose(vname, locator_meta, measure_pattern_name)
         self.view_blacks[vname] = black_rgb
-
-        self.backend.show_pattern("locator", patterns_dir / "locator.png")
-        loc_rgb = self._capture_clean(vname, frames, check_occlusion=False)
         self._save_preview(self.session.path("captures", f"{vname}-locator-preview.png"), loc_rgb)
-        mapping = register_locator(loc_rgb, locator_meta, black_rgb=black_rgb)
         mapping["view_name"] = vname
         mapping["registration_id"] = str(time.time_ns())
         mapping["camera"] = self.backend.camera_snapshot()
@@ -469,9 +525,9 @@ class UnattendedEyeRunner:
         overlay = render_registration_overlay(loc_rgb, mapping, self.layout)
         self._save_preview(self.session.path("maps", f"{vname}-overlay.png"), overlay)
 
-        # Capture unobstructed reference frame at the measurement pattern for occlusion guard
-        self.backend.show_pattern(measure_pattern_name, patterns_dir / f"{measure_pattern_name}.png")
-        ref_rgb = self._capture_clean(vname, frames, check_occlusion=False)
+        if self.ctrl_cfg.get("calibrate_tone") and vname not in self.tone_by_view:
+            self._calibrate_tone(vname, mapping, black_rgb)
+            ref_rgb = self._pattern_capture(vname, measure_pattern_name)
         self.view_refs[vname] = ref_rgb
         self._save_preview(self.session.path("captures", f"{vname}-ref.png"), ref_rgb)
 
@@ -484,6 +540,135 @@ class UnattendedEyeRunner:
             loo_max_error=mapping["loo_max_error"],
         )
         return vname
+
+    def _calibrate_tone(self, name: str, mapping: dict[str, Any], black: np.ndarray) -> None:
+        samples = [(0, self._wall_level(black, mapping))]
+        for level in (48, 80, 112, 160, 208, 240):
+            pattern = f"tone-{level}"
+            path = self.session.path("patterns", f"{pattern}.png")
+            generate_uniform_pattern(self.layout["width"], self.layout["height"], (level,) * 3).save(path)
+            samples.append((level, self._wall_level(self._pattern_capture(name, pattern), mapping)))
+        curve = fit_tone_curve(samples, float(self.ctrl_cfg.get("tone_gamma", 2.2)))
+        self.tone_by_view[name] = curve
+        atomic_write_json(self.session.path("maps", f"{name}-tone.json"), {"samples": samples, **curve})
+
+    def _select_focus(self, view: dict[str, Any], locator: dict[str, Any], pattern: str) -> None:
+        name = str(view["name"])
+        self._pattern_capture(name, pattern)  # Open the stream before adjusting UVC controls.
+        ptz = view.get("ptz") or {}
+        original_focus = self.backend.camera_snapshot().get("focus-abs")
+        configured_sharp = ptz.get("sharp_focus")
+        try:
+            sharp = int(configured_sharp) if configured_sharp is not None else self.backend.find_sharp_focus()
+        except (EmpressError, OSError, ValueError) as exc:
+            raise FocusUnavailable(f"Cannot find sharp focus in {name}: {exc}") from exc
+        start = int(original_focus) if original_focus is not None and str(original_focus).isdigit() else sharp
+        steps = self.cam_cfg.get("defocus_offsets", [0, -20, -40, -60, -80, 20, 40, 60])
+        candidates = list(dict.fromkeys(sharp + int(step) for step in [0, *steps] if sharp + int(step) >= 0))
+        trials = []
+        trial = SeamTrial(self.session, self.backend.get_helios_state, self._write)
+        bound = float(self.ctrl_cfg.get("endpoint_bound", 0.15))
+        probe = float(self.ctrl_cfg.get("focus_probe_step", 0.03))
+        floor = float(self.ctrl_cfg.get("min_score_improvement", 0.001))
+        validation = []
+        for seam in self.layout["seams"]:
+            if seam["id"] in self.exclude_seam_ids:
+                continue
+            values = [value for edge in get_seam_endpoints(trial.original, seam) for value in edge]
+            for delta in (probe, -probe):
+                if probe > 0 and all(abs(value + delta) <= bound for value in values):
+                    validation.append((seam, delta))
+                    break
+
+        probe_seam = None
+        try:
+            for focus in candidates:
+                try:
+                    self.backend.set_measurement_focus(focus)
+                    black, _, gray, mapping = self._capture_pose(name, locator, pattern)
+                except (EmpressError, ValueError) as exc:
+                    trials.append({"focus": focus, "valid": False, "reason": str(exc)})
+                    continue
+                if focus == sharp and self.ctrl_cfg.get("check_geometry", True):
+                    green = np.ascontiguousarray(gray[..., 1])
+                    self.geometry[name] = {
+                        seam["id"]: gap for seam in self.layout["seams"]
+                        if (gap := vertical_gap(green, mapping, seam)) is not None
+                    }
+                    atomic_write_json(self.session.path("maps", f"{name}-geometry.json"), {
+                        "sharp_focus": sharp, "gap_by_seam": self.geometry[name], "map": mapping,
+                    })
+                texture = focus_texture(to_luminance(gray), mapping, self.layout)
+                scorer = DenseEyeScorer(mapping, self.layout)
+                if texture is None:
+                    trials.append({"focus": focus, "valid": False, "reason": "no_usable_tile_interior"})
+                    continue
+                attempts = 0
+                for seam, delta in validation:
+                    sid = seam["id"]
+                    if sid not in scorer.grids or (probe_seam is not None and sid != probe_seam):
+                        continue
+                    if attempts:
+                        gray = self._pattern_capture(name, pattern)
+                    before = scorer.score(gray, black, sid)
+                    if not before["valid"]:
+                        continue
+                    attempts += 1
+                    trial.apply(offset_seam(trial.original, seam, delta))
+                    try:
+                        adjusted = self._pattern_capture(name, pattern)
+                        changed = scorer.score(adjusted, black, sid)
+                    finally:
+                        trial.recover()
+                    restored = self._pattern_capture(name, pattern)
+                    returned = scorer.score(restored, black, sid)
+                    level = self._wall_level(gray, mapping)
+                    drift = max(abs(self._wall_level(image, mapping) / level - 1) for image in (adjusted, restored))
+                    if not changed["valid"] or not returned["valid"] or drift > float(
+                        self.ctrl_cfg.get("max_brightness_drift", 0.05)
+                    ):
+                        if attempts >= 3:
+                            break
+                        continue
+                    signal = min(
+                        (changed[key] - before[key]) * np.sign(delta)
+                        for key in ("score", "wide_score")
+                    )
+                    noise = max(abs(returned[key] - before[key]) for key in ("score", "wide_score"))
+                    trials.append({"focus": focus, "texture": texture, "probe_seam": sid,
+                                   "signal": float(signal), "noise": noise,
+                                   "valid": bool(signal > max(floor, noise * 2))})
+                    if trials[-1]["valid"]:
+                        probe_seam = sid
+                        break
+                    if attempts >= 3:
+                        break
+                if not any(row["focus"] == focus for row in trials):
+                    trials.append({"focus": focus, "valid": False, "reason": "no_usable_seam_probe"})
+            valid = sorted((row for row in trials if row["valid"]), key=lambda row: row["texture"])
+            report = {"view": name, "sharp": sharp, "options": trials, "selected": valid[0]["focus"] if valid else None}
+            atomic_write_json(self.session.path("maps", f"{name}-focus.json"), report)
+            if self.review:
+                if valid:
+                    self.backend.set_measurement_focus(valid[0]["focus"])
+                while True:
+                    decision = self.review({"stage": "focus", **report}).strip().lower()
+                    if decision == "skip":
+                        raise FocusUnavailable(f"Operator skipped focus in {name}")
+                    if decision in {"", "accept"} and valid:
+                        break
+                    if decision.isdigit() and any(row["focus"] == int(decision) for row in valid):
+                        report["selected"] = int(decision)
+                        break
+            if report["selected"] is None:
+                raise FocusUnavailable(f"No verified focus candidate for view {name}")
+            self.backend.set_measurement_focus(report["selected"])
+            self.focus_by_view[name] = report["selected"]
+            atomic_write_json(self.session.path("maps", f"{name}-focus.json"), report)
+        finally:
+            trial.recover()
+            if name not in self.focus_by_view:
+                self.backend.set_measurement_focus(start)
 
     def run(self, passes: int | None = None, resume: bool = False) -> dict[str, Any]:
         """Run the existing dry-run or tune seams individually."""
@@ -542,6 +727,7 @@ class UnattendedEyeRunner:
 
     def _reading(self, view: str, scorer: DenseEyeScorer, sid: str, label: str) -> SeamReading | None:
         captures = []
+        rgb = None
         frames = int(self.ctrl_cfg.get("capture_frames", 30))
         repeats = max(2, int(self.ctrl_cfg.get("repeats", 2)))
         lighting_limit = float(self.ctrl_cfg.get("max_brightness_drift", 0.05))
@@ -556,15 +742,22 @@ class UnattendedEyeRunner:
                 captures.append(scorer.score(rgb, self.view_blacks[view], sid))
             if all(capture["valid"] for capture in captures):
                 values = np.array([capture["score"] for capture in captures])
+                wide_values = np.array([capture["wide_score"] for capture in captures])
                 variation = float(np.ptp(values))
-                if variation <= float(self.ctrl_cfg.get("max_repeat_variation", 0.02)):
+                wide_variation = float(np.ptp(wide_values))
+                if max(variation, wide_variation) <= float(self.ctrl_cfg.get("max_repeat_variation", 0.02)):
                     score = float(np.median(values))
+                    if self.ctrl_cfg.get("save_trial_captures"):
+                        path = self.session.path("captures", f"{label}.npz")
+                        np.savez_compressed(path, image=rgb, black=self.view_blacks[view])
                     atomic_write_json(self.session.path("measurements", f"{label}.json"), {
                         "view": view, "seam": sid, "score": score, "variation": variation,
                         "captures": captures, "registration_id": self.view_maps[view]["registration_id"],
                     })
-                    return SeamReading(score, variation)
+                    return SeamReading(score, variation, float(np.median(wide_values)), wide_variation)
             self.session.event("seam_measurement_retake", view=view, seam=sid, attempt=attempt)
+        if rgb is not None and self.ctrl_cfg.get("save_trial_captures"):
+            np.savez_compressed(self.session.path("captures", f"{label}.npz"), image=rgb, black=self.view_blacks[view])
         atomic_write_json(self.session.path("measurements", f"{label}.json"), {
             "view": view, "seam": sid, "captures": captures, "valid": False,
         })
@@ -575,7 +768,17 @@ class UnattendedEyeRunner:
         self.view_blacks.clear()
         self.view_refs.clear()
         name = self._prepare_view(view, locator, pattern)
-        return DenseEyeScorer(self.view_maps[name], self.layout)
+        return DenseEyeScorer(self.view_maps[name], self.layout, tone_curve=self.tone_by_view.get(name))
+
+    def _widths_confirm(self, before: SeamReading, after: SeamReading) -> bool:
+        if before.wide_score is None or after.wide_score is None:
+            return True
+        narrow = after.score - before.score
+        wide = after.wide_score - before.wide_score
+        floor = float(self.ctrl_cfg.get("min_score_improvement", 0.001))
+        if abs(narrow) <= max(floor, before.variation, after.variation):
+            return abs(wide) <= max(floor, before.wide_variation, after.wide_variation)
+        return narrow * wide > 0 and abs(wide) > max(floor, before.wide_variation, after.wide_variation)
 
     def _tune_one(
         self, view: str, scorer: DenseEyeScorer, seam: dict[str, Any], limit: int, label: str,
@@ -586,6 +789,15 @@ class UnattendedEyeRunner:
         initial = self._reading(view, scorer, sid, f"{label}-initial")
         if initial is None:
             return {"status": "deferred", "reason": "invalid_initial_reading"}, None
+        gap = self.geometry.get(view, {}).get(sid)
+        target = float(self.ctrl_cfg.get("target_contrast", 0.0))
+        floor = float(self.ctrl_cfg.get("min_score_improvement", 0.001))
+        if gap is not None and abs(gap) > 0.04 and abs(initial.score - target) > max(floor, initial.variation, 0.005):
+            if gap * (initial.score - target) > 0:
+                retry = self._reading(view, scorer, sid, f"{label}-geometry-recheck")
+                if retry is None or gap * (retry.score - target) > 0:
+                    return {"status": "deferred", "reason": "geometry_disagreement", "gap": gap}, None
+                initial = retry
         values = [v for edge in get_seam_endpoints(trial.original, seam) for v in edge]
         bound = float(self.ctrl_cfg.get("endpoint_bound", 0.15))
         residual = float(self.ctrl_cfg.get("residual_bound", bound))
@@ -598,14 +810,11 @@ class UnattendedEyeRunner:
             trial_count += 1
             trial.apply(offset_seam(trial.original, seam, offset))
             reading = self._reading(view, scorer, sid, f"{label}-try-{trial_count:03d}")
-            if reading is None:
+            if reading is None or not self._widths_confirm(initial, reading):
                 trial.apply(trial.original)
-            else:
-                readings[offset] = reading
+                return None
+            readings[offset] = reading
             return reading
-
-        target = float(self.ctrl_cfg.get("target_contrast", 0.0))
-        floor = float(self.ctrl_cfg.get("min_score_improvement", 0.001))
         try:
             if low > high or not low <= 0 <= high:
                 low = high = 0.0
@@ -629,7 +838,7 @@ class UnattendedEyeRunner:
                 if max(abs(v) for edge in get_seam_endpoints(candidate, seam) for v in edge) <= bound:
                     trial.apply(candidate)
                     anchor_reading = self._reading(view, scorer, sid, f"{label}-anchor")
-                    if anchor_reading and abs(best_reading.score - target) - abs(anchor_reading.score - target) > max(
+                    if anchor_reading and self._widths_confirm(initial, anchor_reading) and abs(best_reading.score - target) - abs(anchor_reading.score - target) > max(
                         floor, best_reading.variation, anchor_reading.variation,
                     ):
                         best, best_reading, improved = candidate, anchor_reading, True
@@ -659,6 +868,8 @@ class UnattendedEyeRunner:
             trial.recover()
         if after is None:
             return {"decision": "unusable"}
+        if not self._widths_confirm(before, after):
+            return {"decision": "unusable", "reason": "widths_disagree_on_change"}
         target = float(self.ctrl_cfg.get("target_contrast", 0.0))
         margin = max(float(self.ctrl_cfg.get("min_score_improvement", 0.001)), before.variation, after.variation)
         improvement = abs(before.score - target) - abs(after.score - target)
@@ -677,6 +888,113 @@ class UnattendedEyeRunner:
         if "candidate" in usable.values():
             return "candidate"
         return "current"
+
+    def _review_overlay(self, name: str, seams: dict[str, dict[str, Any]], pending: dict[str, Any]) -> None:
+        image = generate_uniform_pattern(self.layout["width"], self.layout["height"], (128,) * 3)
+        draw = ImageDraw.Draw(image)
+        target = float(self.ctrl_cfg.get("target_contrast", 0.0))
+        for sid, (proposal, _) in pending.items():
+            seam = seams[sid]
+            p, start, end = seam["pos"], seam["start"], seam["start"] + seam["span"]
+            line = (p, start, p, end) if seam["axis"] == "v" else (start, p, end, p)
+            color = (240, 75, 65) if proposal.get("initial_score", target) > target else (75, 165, 255)
+            draw.line(line, fill=color, width=3)
+            draw.text((line[0] + 3, line[1] + 3), sid, fill="white", stroke_width=1, stroke_fill="black")
+        path = self.session.path("captures", f"{name}-review.png")
+        image.save(path)
+        self.backend.show_pattern("review", path)
+
+    def _review_candidate(
+        self, seam: dict[str, Any], candidate: dict[str, Any],
+    ) -> dict[str, Any]:
+        """Copy only this seam's fields onto the latest wall settings."""
+        current = snapshot_seams(self.backend.get_helios_state())
+        for receiver, module, edge in seam["edges"]:
+            target = current["dev"]["receivers"][receiver]["ldms"][module]["seams"]
+            source = candidate["dev"]["receivers"][receiver]["ldms"][module]["seams"]
+            target.update({edge: source[edge], edge + "d": source[edge + "d"]})
+        return current
+
+    def _review_view(
+        self, view: dict[str, Any], locator: dict[str, Any], pattern: str,
+        seams: dict[str, dict[str, Any]], pending: dict[str, tuple[dict[str, Any], dict[str, Any] | None]],
+    ):
+        """Yield decisions only after applying and verifying each approved change."""
+        name = str(view["name"])
+        skipped: set[str] = set()
+        overrides: set[str] = set()
+        assert self.review is not None
+        try:
+            while pending:
+                self._review_overlay(name, seams, pending)
+                command = self.review({
+                    "stage": "seams", "view": name,
+                    "proposals": {sid: result for sid, (result, _) in pending.items()},
+                    "skipped": sorted(skipped),
+                }).strip().split()
+                action = command[0].lower() if command else "accept"
+                sid = command[1] if len(command) > 1 else None
+                if action == "skip" and sid in pending:
+                    skipped.add(sid)
+                elif action in {"accept", "skip", "stop"} and sid is None:
+                    if action == "stop":
+                        raise EmpressError("Operator stopped the review")
+                    if action == "skip":
+                        skipped.update(pending)
+                    break
+                elif action == "set" and sid in pending and len(command) == 3:
+                    try:
+                        offset = float(command[2])
+                    except ValueError:
+                        continue
+                    current = snapshot_seams(self.backend.get_helios_state())
+                    bound = float(self.ctrl_cfg.get("endpoint_bound", 0.15))
+                    limits = get_seam_endpoints(current, seams[sid])
+                    if not np.isfinite(offset) or any(abs(value + offset) > bound for edge in limits for value in edge):
+                        continue
+                    pending[sid] = ({**pending[sid][0], "offset": offset}, offset_seam(current, seams[sid], offset))
+                    overrides.add(sid)
+                    skipped.discard(sid)
+                elif action == "show" and sid in pending and pending[sid][1] is not None:
+                    trial = SeamTrial(self.session, self.backend.get_helios_state, self._write)
+                    self._pattern_capture(name, pattern)
+                    try:
+                        self.review({"stage": "preview", "view": name, "seam": sid, "setting": "current"})
+                        trial.apply(self._review_candidate(seams[sid], pending[sid][1]))
+                        self.review({"stage": "preview", "view": name, "seam": sid, "setting": "candidate"})
+                    finally:
+                        trial.recover()
+        finally:
+            self.backend.show_pattern(pattern, self.session.path("patterns", f"{pattern}.png"))
+
+        if skipped == set(pending):
+            for sid, (result, _) in pending.items():
+                yield sid, {**result, "status": "operator_skipped"}
+            return
+        scorer = self._configure_view(view, locator, pattern)
+        for sid, (result, patch) in pending.items():
+            if sid in skipped:
+                yield sid, {**result, "status": "operator_skipped"}
+                continue
+            if patch is None:
+                yield sid, result
+                continue
+            candidate = self._review_candidate(seams[sid], patch)
+            for attempt in range(2):
+                try:
+                    comparison = self._compare_in_view(name, scorer, sid, candidate, f"{name}-{sid}-approved-{attempt}")
+                    break
+                except CaptureConditionsChanged:
+                    self.tone_by_view.pop(name, None)
+                    comparison = {"decision": "unusable"}
+                    scorer = self._configure_view(view, locator, pattern)
+            accepted = comparison["decision"] == "candidate" or (
+                sid in overrides and comparison["decision"] != "unusable"
+            )
+            if accepted:
+                SeamTrial(self.session, self.backend.get_helios_state, self._write).accept(candidate)
+            status = "operator_override" if accepted and sid in overrides else "improved" if accepted else "deferred"
+            yield sid, {**result, "status": status, "review_verification": comparison}
 
     def _run_seams(
         self, locator: dict[str, Any], pattern: str, passes: int | None, resume: bool,
@@ -699,6 +1017,7 @@ class UnattendedEyeRunner:
         signature = sha256_json({
             "layout": self.layout["hash"], "views": self.views, "camera": self.cam_cfg,
             "control": self.ctrl_cfg, "excluded": sorted(self.exclude_seam_ids), "anchor": self.anchor_patch,
+            **({"review": True} if self.review else {}),
         })
         checkpoint = read_json(key) if key.exists() else {
             "signature": signature, "results": {}, "overlaps": {}, "coverage": {},
@@ -714,8 +1033,15 @@ class UnattendedEyeRunner:
             raise EmpressError("control.primary_view must name a configured camera view")
         seams = {seam["id"]: seam for seam in self.layout["seams"]}
         completed_views: list[str] = []
+        deferred_views: dict[str, str] = {}
         for name, view in views.items():
-            scorer = self._configure_view(view, locator, pattern)
+            try:
+                scorer = self._configure_view(view, locator, pattern)
+            except (FocusUnavailable, UnstableCapture) as exc:
+                deferred_views[name] = str(exc)
+                self.session.event("view_deferred", view=name, reason=str(exc))
+                continue
+            pending: dict[str, tuple[dict[str, Any], dict[str, Any] | None]] = {}
             coverage[name] = sorted(scorer.grids)
             self.session.event("view_new_seams", view=name)
             for sid in scorer.grids:
@@ -726,18 +1052,26 @@ class UnattendedEyeRunner:
                     continue
                 for attempt in range(2):
                     try:
-                        result, _ = self._tune_one(name, scorer, seams[sid], limit, f"{name}-{sid}-{attempt}")
+                        result, candidate = self._tune_one(
+                            name, scorer, seams[sid], limit, f"{name}-{sid}-{attempt}", apply=self.review is None,
+                        )
                         break
                     except CaptureConditionsChanged:
-                        result = {"status": "deferred", "reason": "unstable_lighting"}
+                        self.tone_by_view.pop(name, None)
+                        result, candidate = {"status": "deferred", "reason": "unstable_lighting"}, None
                         scorer = self._configure_view(view, locator, pattern)
-                results[sid] = {"view": name, **result}
-                atomic_write_json(key, checkpoint)
+                if self.review and (candidate is not None or result["status"] == "deferred"):
+                    pending[sid] = ({"view": name, **result}, candidate)
+                else:
+                    results[sid] = {"view": name, **result}
+                    atomic_write_json(key, checkpoint)
 
             self.session.event("view_overlap_seams", view=name)
             view_overlaps = overlaps.setdefault(name, {})
             for sid, entry in list(results.items()):
                 if sid in self.exclude_seam_ids or sid in view_overlaps or entry["view"] == name:
+                    continue
+                if entry["status"] == "operator_override" and self.review is None:
                     continue
                 other_views = [prior for prior in completed_views if sid in coverage[prior]]
                 if not other_views:
@@ -753,6 +1087,7 @@ class UnattendedEyeRunner:
                         )
                         break
                     except CaptureConditionsChanged:
+                        self.tone_by_view.pop(name, None)
                         proposal, candidate = {"status": "deferred", "reason": "unstable_lighting"}, None
                         scorer = self._configure_view(view, locator, pattern)
                 if candidate is None:
@@ -763,21 +1098,25 @@ class UnattendedEyeRunner:
                 comparisons = {}
                 for check in [name, *other_views]:
                     for attempt in range(2):
-                        if check != name or attempt:
-                            check_scorer = self._configure_view(views[check], locator, pattern)
-                        else:
-                            check_scorer = scorer
                         try:
+                            if check != name or attempt:
+                                check_scorer = self._configure_view(views[check], locator, pattern)
+                            else:
+                                check_scorer = scorer
                             comparisons[check] = self._compare_in_view(
                                 check, check_scorer, sid, candidate, f"{name}-{sid}-verify-{check}-{attempt}",
                             )
                             break
-                        except CaptureConditionsChanged:
-                            comparisons[check] = {"decision": "unusable", "reason": "unstable_lighting"}
+                        except (CaptureConditionsChanged, UnstableCapture, FocusUnavailable) as exc:
+                            self.tone_by_view.pop(check, None)
+                            comparisons[check] = {"decision": "unusable", "reason": str(exc)}
                 decision = self._overlap_decision(
                     {check: comparison["decision"] for check, comparison in comparisons.items()}, name, primary,
                 )
                 entry = {"status": decision, "comparisons": comparisons}
+                if self.review and (decision == "candidate" or decision == "disputed"):
+                    pending[sid] = ({"view": name, **proposal, "comparisons": comparisons}, candidate)
+                    continue
                 if decision == "candidate":
                     SeamTrial(self.session, self.backend.get_helios_state, self._write).accept(candidate)
                     results[sid] = {"view": name, **proposal}
@@ -796,15 +1135,33 @@ class UnattendedEyeRunner:
                     entry["neighbor_scores"] = rechecked
                 view_overlaps[sid] = entry
                 atomic_write_json(key, checkpoint)
+            if pending:
+                for sid, result in self._review_view(view, locator, pattern, seams, pending):
+                    if sid in results and "comparisons" in result:
+                        view_overlaps[sid] = result
+                        if result["status"] in {"improved", "operator_override"}:
+                            results[sid] = result
+                    else:
+                        results[sid] = result
+                    atomic_write_json(key, checkpoint)
             completed_views.append(name)
 
         covered = {sid for ids in coverage.values() for sid in ids}
+        for sid in covered - results.keys() - self.exclude_seam_ids:
+            results[sid] = {"status": "deferred", "reason": "no_verified_measurement"}
         final_seams = snapshot_seams(self.backend.get_helios_state())
         atomic_write_json(self.session.path("automatic-eye-seams.json"), final_seams)
         summary = {
             "results": results,
             "overlaps": overlaps,
             "coverage_by_view": coverage,
+            "deferred_views": deferred_views,
+            "review_queue": {
+                "seams": sorted(sid for sid, result in results.items() if result["status"] in {"deferred", "unchanged"}),
+                "overlaps": {name: sorted(sid for sid, result in records.items()
+                                          if result["status"] in {"deferred", "disputed"})
+                             for name, records in overlaps.items()},
+            },
             "covered_seams": sorted(covered),
             "uncovered_seams": sorted(set(seams) - covered),
             "disputed_seams": sorted({sid for records in overlaps.values() for sid, result in records.items()

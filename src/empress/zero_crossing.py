@@ -213,6 +213,8 @@ def compute_response_calibration(
 class SeamReading:
     score: float
     variation: float
+    wide_score: float | None = None
+    wide_variation: float = 0.0
 
 
 def tune_seam(

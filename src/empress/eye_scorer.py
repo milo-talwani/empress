@@ -398,11 +398,17 @@ def render_eye_overlay(
 class DenseEyeScorer:
     """Measure a whole seam interior with a local brightness baseline on each side."""
 
-    def __init__(self, mapping: dict[str, Any], layout: dict[str, Any]) -> None:
+    def __init__(
+        self, mapping: dict[str, Any], layout: dict[str, Any], *,
+        tone_curve: dict[str, list[float]] | None = None,
+        width_deadband: float = 0.0025,
+    ) -> None:
         if mapping.get("layout_hash") != layout["hash"]:
             raise EmpressError("Locator mapping layout_hash does not match layout.hash")
         self.image_shape = tuple(mapping["image_shape"][:2])
         self.offsets = np.arange(-7.0, 7.1, 0.5)
+        self.tone_curve = tone_curve
+        self.width_deadband = width_deadband
         self.grids: dict[str, np.ndarray] = {}
         h, w = self.image_shape
         for seam in layout["seams"]:
@@ -438,18 +444,30 @@ class DenseEyeScorer:
             return {"valid": False, "reason": "nonfinite_capture"}
         if (raw >= 245.0).mean() > 0.01:
             return {"valid": False, "reason": "clipped"}
-        samples = np.maximum(to_luminance(raw) - to_luminance(black), 0.0)
+        lit, dark = to_luminance(raw), to_luminance(black)
+        if self.tone_curve is not None:
+            camera, linear = self.tone_curve["camera"], self.tone_curve["linear"]
+            if np.any(lit > camera[-1]):
+                return {"valid": False, "reason": "outside_calibrated_tone_range"}
+            lit = np.interp(lit, camera, linear)
+            dark = np.interp(dark, camera, linear)
+        samples = np.maximum(lit - dark, 0.0)
         left = np.median(samples[:, self.offsets <= -4.5], axis=1)
         right = np.median(samples[:, self.offsets >= 4.5], axis=1)
         usable = (left >= 15.0) & (right >= 15.0)
         if usable.mean() < 0.9:
             return {"valid": False, "reason": "low_signal"}
-        core = np.abs(self.offsets) <= 2.5
-        fraction = (self.offsets[core] + 5.75) / 11.5
+        fraction = (self.offsets + 5.75) / 11.5
         baseline = left[:, None] * (1 - fraction) + right[:, None] * fraction
-        contrast = ((samples[usable][:, core] - baseline[usable]) / baseline[usable]).mean(axis=1)
+        standard = (samples[usable] - baseline[usable]) / np.maximum(baseline[usable], 1e-6)
+        narrow = standard[:, np.abs(self.offsets) <= 2.5].mean(axis=1)
+        wide = standard[:, np.abs(self.offsets) <= 3.5].mean(axis=1)
+        score, wide_score = float(np.median(narrow)), float(np.median(wide))
+        if score * wide_score < 0 and min(abs(score), abs(wide_score)) > self.width_deadband:
+            return {"valid": False, "reason": "width_disagreement", "score": score, "wide_score": wide_score}
         return {
             "valid": True,
-            "score": float(np.median(contrast)),
-            "profile": contrast.tolist(),
+            "score": score,
+            "wide_score": wide_score,
+            "profile": narrow.tolist(),
         }
