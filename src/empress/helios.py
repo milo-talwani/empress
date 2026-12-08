@@ -14,7 +14,7 @@ from pathlib import Path
 from typing import Any
 
 from .layout import verify_inventory
-from .patches import check_endpoint_bounds, flatten_patch, patches_equal, snapshot_seams
+from .patches import changed_endpoint_violations, flatten_patch, patches_equal, snapshot_seams
 from .session import EmpressError, Session, atomic_write_json, read_json
 
 
@@ -265,7 +265,10 @@ def apply_patch(
         baseline_patch = read_json(baseline_path)
         restoring = patches_equal(patch, baseline_patch)
         if not restoring:
-            violations = check_endpoint_bounds(patch, endpoint_bound)
+            trial_path = session.path("pending-trial.json")
+            trial = read_json(trial_path) if trial_path.exists() else None
+            restore = trial["original"] if trial and patches_equal(patch, trial["original"]) else None
+            violations = changed_endpoint_violations(patch, current, endpoint_bound, restore)
             if violations:
                 raise EmpressError(
                     f"Patch exceeds endpoint_bound={endpoint_bound}: first={violations[0]}"

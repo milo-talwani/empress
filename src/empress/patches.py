@@ -195,3 +195,34 @@ def check_endpoint_bounds(patch: dict[str, Any], bound: float) -> list[tuple[str
                 if max(abs(start), abs(end)) > bound + eps:
                     violations.append((str(rid), owner, side, start, end))
     return violations
+
+
+def offset_seam(
+    patch: dict[str, Any], seam: dict[str, Any], offset: float | None
+) -> dict[str, Any]:
+    """Move both edges by the same amount; None tests clearing just this seam."""
+    out = copy.deepcopy(patch)
+    for rid, mid, side in seam["edges"]:
+        fields = out["dev"]["receivers"][str(rid)]["ldms"][str(mid)]["seams"]
+        fields[side] = 0.0 if offset is None else round(fields[side] + offset, 5)
+        if offset is None:
+            fields[side + "d"] = 0.0
+    return out
+
+
+def changed_endpoint_violations(
+    patch: dict[str, Any], current: dict[str, Any], bound: float,
+    restore: dict[str, Any] | None = None,
+) -> list[tuple[str, str, str, float, float]]:
+    """Preserve existing endpoints and permit an exact rollback of a journaled trial."""
+    requested = flatten_patch(patch)
+    before = flatten_patch(current)
+    original = flatten_patch(restore) if restore is not None else {}
+    violations = []
+    for rid, owner, side, start, end in check_endpoint_bounds(patch, bound):
+        keys = ((rid, owner, side), (rid, owner, side + "d"))
+        unchanged = all(requested[key] == before[key] for key in keys)
+        restoring = all(requested[key] == original.get(key) for key in keys)
+        if not unchanged and not restoring:
+            violations.append((rid, owner, side, start, end))
+    return violations
