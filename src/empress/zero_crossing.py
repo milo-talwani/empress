@@ -215,12 +215,20 @@ class SeamReading:
     variation: float
     wide_score: float | None = None
     wide_variation: float = 0.0
+    bands: tuple[float, float, float] | None = None
+    band_variation: float = 0.0
 
-    def verifies(self, target: float, tolerance: float, variation_limit: float) -> bool:
+    def band_peak(self, target: float) -> float:
+        return max(abs(value - target) for value in self.bands) if self.bands else 0.0
+
+    def verifies(
+        self, target: float, tolerance: float, variation_limit: float, band_tolerance: float = np.inf,
+    ) -> bool:
         """Require the measured spread to fit inside a fixed acceptance band."""
         return (
             max(self.variation, self.wide_variation) <= variation_limit
             and abs(self.score - target) + self.variation <= tolerance
+            and self.band_peak(target) + self.band_variation <= band_tolerance
         )
 
 
@@ -238,14 +246,17 @@ def tune_seam(
     test_zero: bool,
     acceptance_tolerance: float = 0.001,
     verification_variation: float = 0.0005,
-    stop_on_invalid: bool = False,
+    stop_on_invalid: bool | Callable[[], bool] = False,
 ) -> tuple[float | None, bool]:
     """Find the best measured offset; None is an explicit zeroed-seam candidate."""
     best_offset: float | None = 0.0
     best = initial
     measured: dict[float | None, SeamReading | None] = {0.0: initial}
     if initial.verifies(target, acceptance_tolerance, verification_variation):
-        return best_offset, True
+        return best_offset, False
+
+    def stop_after_rejection() -> bool:
+        return stop_on_invalid() if callable(stop_on_invalid) else stop_on_invalid
 
     def evaluate(offset: float | None) -> None:
         nonlocal best_offset, best
@@ -267,7 +278,7 @@ def tune_seam(
         evaluate(offset)
         if best.verifies(target, acceptance_tolerance, verification_variation):
             return best_offset, best_offset != 0.0
-        if stop_on_invalid and measured.get(offset) is None and offset in measured:
+        if stop_after_rejection() and measured.get(offset) is None and offset in measured:
             return best_offset, best_offset != 0.0
     if test_zero:
         evaluate(None)
@@ -276,7 +287,7 @@ def tune_seam(
         samples = sorted((x, val) for x, val in measured.items() if x is not None and val is not None)
         if len(samples) < 2 or best.verifies(target, acceptance_tolerance, verification_variation):
             break
-        if stop_on_invalid and any(reading is None for reading in measured.values()):
+        if stop_after_rejection() and any(reading is None for reading in measured.values()):
             break
         pairs = list(zip(samples, samples[1:]))
         brackets = [

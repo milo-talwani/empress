@@ -463,11 +463,20 @@ class DenseEyeScorer:
         narrow = standard[:, np.abs(self.offsets) <= 2.5].mean(axis=1)
         wide = standard[:, np.abs(self.offsets) <= 3.5].mean(axis=1)
         score, wide_score = float(np.median(narrow)), float(np.median(wide))
+        # Keep the signed center and shoulders separate so opposite errors cannot cancel.
+        masks = {
+            "center": np.abs(self.offsets) <= 0.5,
+            "left": (self.offsets >= -3.5) & (self.offsets <= -1.0),
+            "right": (self.offsets >= 1.0) & (self.offsets <= 3.5),
+        }
+        bands = {name: float(np.median(standard[:, mask].mean(axis=1))) for name, mask in masks.items()}
         if score * wide_score < 0 and min(abs(score), abs(wide_score)) > self.width_deadband:
-            return {"valid": False, "reason": "width_disagreement", "score": score, "wide_score": wide_score}
+            return {"valid": False, "reason": "width_disagreement", "score": score,
+                    "wide_score": wide_score, "bands": bands}
         return {
             "valid": True,
             "score": score,
             "wide_score": wide_score,
+            "bands": bands,
             "profile": narrow.tolist(),
         }

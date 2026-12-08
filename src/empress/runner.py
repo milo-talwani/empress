@@ -458,6 +458,9 @@ class UnattendedEyeRunner:
         self.target = float(self.ctrl_cfg.get("target_contrast", 0.0))
         self.acceptance_tolerance = float(self.ctrl_cfg.get("acceptance_tolerance", 0.001))
         self.verification_variation = float(self.ctrl_cfg.get("verification_variation", 0.0005))
+        self.band_tolerance = float(self.ctrl_cfg.get("band_tolerance", 0.01))
+        if not np.isfinite(self.band_tolerance) or self.band_tolerance <= 0:
+            raise EmpressError("Band tolerance must be a positive finite score")
         self.retry_camera_shift = bool(self.cam_cfg.get("retry_camera_shift", True))
         if not np.isfinite([self.target, self.acceptance_tolerance, self.verification_variation]).all() or not (
             0 < self.verification_variation <= self.acceptance_tolerance
@@ -774,7 +777,19 @@ class UnattendedEyeRunner:
         variation, wide_variation = float(np.ptp(narrow)), float(np.ptp(wide))
         if max(variation, wide_variation) > float(self.ctrl_cfg.get("max_repeat_variation", 0.02)):
             return None
-        return SeamReading(float(np.median(narrow)), variation, float(np.median(wide)), wide_variation)
+        bands, band_variation = self._band_samples(captures)
+        return SeamReading(float(np.median(narrow)), variation, float(np.median(wide)), wide_variation,
+                           bands, band_variation)
+
+    @staticmethod
+    def _band_samples(
+        captures: list[dict[str, Any]],
+    ) -> tuple[tuple[float, float, float] | None, float]:
+        if not captures or not all("bands" in capture for capture in captures):
+            return None, 0.0
+        values = np.array([[capture["bands"][key] for key in ("center", "left", "right")] for capture in captures])
+        center, left, right = np.median(values, axis=0)
+        return (float(center), float(left), float(right)), float(np.ptp(values, axis=0).max())
 
     def _reading(self, view: str, scorer: DenseEyeScorer, sid: str, label: str) -> SeamReading | None:
         captures = []
@@ -831,6 +846,18 @@ class UnattendedEyeRunner:
             return abs(wide) <= max(floor, before.wide_variation, after.wide_variation)
         return narrow * wide > 0 and abs(wide) > max(floor, before.wide_variation, after.wide_variation)
 
+    def _verifies(self, reading: SeamReading) -> bool:
+        return reading.verifies(
+            self.target, self.acceptance_tolerance, self.verification_variation, self.band_tolerance,
+        )
+
+    def _band_regressed(self, before: SeamReading, after: SeamReading) -> bool:
+        current, proposed = before.band_peak(self.target), after.band_peak(self.target)
+        if proposed <= self.band_tolerance:
+            return False
+        noise = before.band_variation + after.band_variation
+        return proposed - noise > max(current, self.band_tolerance)
+
     def _tune_one(
         self, view: str, scorer: DenseEyeScorer, seam: dict[str, Any], limit: int, label: str,
         *, stop_on_invalid: bool = False, use_geometry: bool = True,
@@ -861,16 +888,21 @@ class UnattendedEyeRunner:
         low, high = max(-residual, -bound - min(values)), min(residual, bound - max(values))
         trial_count = 0
         invalid_trials = 0
+        band_rejections = 0
         readings: dict[float | None, SeamReading] = {0.0: initial}
 
         def measure(offset: float | None) -> SeamReading | None:
-            nonlocal trial_count, invalid_trials
+            nonlocal trial_count, invalid_trials, band_rejections
             trial_count += 1
             trial.apply(offset_seam(trial.original, seam, offset))
             reading = self._reading(view, scorer, sid, f"{label}-try-{trial_count:03d}")
             if reading is None or not self._widths_confirm(initial, reading):
                 invalid_trials += 1
                 trial.apply(trial.original)
+                return None
+            if self._band_regressed(initial, reading):
+                trial.apply(trial.original)
+                band_rejections += 1
                 return None
             readings[offset] = reading
             return reading
@@ -887,7 +919,7 @@ class UnattendedEyeRunner:
                 test_zero=not patches_equal(trial.original, offset_seam(trial.original, seam, None)),
                 acceptance_tolerance=self.acceptance_tolerance,
                 verification_variation=self.verification_variation,
-                stop_on_invalid=stop_on_invalid,
+                stop_on_invalid=lambda: stop_on_invalid and invalid_trials > 0,
             )
             best = trial.original if not improved else offset_seam(trial.original, seam, offset)
             best_reading = readings[offset]
@@ -900,14 +932,16 @@ class UnattendedEyeRunner:
                 if max(abs(v) for edge in get_seam_endpoints(candidate, seam) for v in edge) <= bound:
                     trial.apply(candidate)
                     anchor_reading = self._reading(view, scorer, sid, f"{label}-anchor")
-                    if anchor_reading and self._widths_confirm(initial, anchor_reading) and abs(best_reading.score - target) - abs(anchor_reading.score - target) > max(
-                        floor, best_reading.variation, anchor_reading.variation,
-                    ):
+                    if (anchor_reading and self._widths_confirm(initial, anchor_reading)
+                            and not self._band_regressed(initial, anchor_reading)
+                            and abs(best_reading.score - target) - abs(anchor_reading.score - target) > max(
+                                floor, best_reading.variation, anchor_reading.variation,
+                            )):
                         best, best_reading, improved = candidate, anchor_reading, True
                         offset = "anchor"
         finally:
             trial.recover()
-        verified = best_reading.verifies(target, self.acceptance_tolerance, self.verification_variation)
+        verified = self._verifies(best_reading)
         resolution = float(self.ctrl_cfg.get("min_power", 0.0025))
         at_limit = isinstance(offset, (int, float)) and (offset <= low + resolution or offset >= high - resolution)
         retry = not verified and (
@@ -917,6 +951,7 @@ class UnattendedEyeRunner:
         return {
             "status": "improved" if improved else "already_acceptable" if verified else "unchanged",
             "offset": offset, "trials": trial_count, "invalid_trials": invalid_trials,
+            "band_rejections": band_rejections,
             "initial_score": initial.score, "score": best_reading.score, "verified": verified,
             "retry_measurement": retry,
         }, best if improved else None
@@ -1000,9 +1035,7 @@ class UnattendedEyeRunner:
                             result["verified"] = verified_home.get("candidate_verified", False)
                     else:
                         confirmed = self._reading(name, scorer, sid, f"{label}-final-home")
-                        result["verified"] = bool(confirmed and confirmed.verifies(
-                            self.target, self.acceptance_tolerance, self.verification_variation,
-                        ))
+                        result["verified"] = bool(confirmed and self._verifies(confirmed))
                         if result["verified"]:
                             result.update(status="already_acceptable", score=confirmed.score)
                 except CaptureConditionsChanged:
@@ -1039,15 +1072,18 @@ class UnattendedEyeRunner:
         target = float(self.ctrl_cfg.get("target_contrast", 0.0))
         margin = max(float(self.ctrl_cfg.get("min_score_improvement", 0.001)), before.variation, after.variation)
         improvement = abs(before.score - target) - abs(after.score - target)
-        current_verified = before.verifies(target, self.acceptance_tolerance, self.verification_variation)
-        candidate_verified = after.verifies(target, self.acceptance_tolerance, self.verification_variation)
+        current_verified = self._verifies(before)
+        candidate_verified = self._verifies(after)
         if current_verified != candidate_verified:
             # Allow a clearly measurable small move that crosses the acceptance threshold.
             margin = max(before.variation, after.variation)
+        band_regression = self._band_regressed(before, after)
+        decision = "candidate" if improvement > margin else "current" if improvement < -margin else "tie"
         return {
-            "decision": "candidate" if improvement > margin else "current" if improvement < -margin else "tie",
+            "decision": "current" if band_regression else decision,
             "current_score": before.score, "candidate_score": after.score, "margin": margin,
             "current_verified": current_verified, "candidate_verified": candidate_verified,
+            "band_regression": band_regression,
             "repeatable": max(before.variation, before.wide_variation, after.variation, after.wide_variation)
             <= self.verification_variation,
             "upper_regression": max(0.0, -improvement) + before.variation + after.variation,
@@ -1208,16 +1244,33 @@ class UnattendedEyeRunner:
             reading = self._reading_from_captures(scores)
             if reading is None:
                 reasons = sorted({row.get("reason", "unstable_repeats") for row in scores})
-                records[sid] = {"status": "unverified", "reasons": reasons}
+                bands, variation = self._band_samples(scores)
+                peak = max(abs(value - self.target) for value in bands) if bands else 0.0
+                detected = peak - variation > self.band_tolerance
+                records[sid] = {"status": "band_detected" if detected else "unverified", "reasons": reasons,
+                                "band_status": "band_detected" if detected else "unverified",
+                                "bands": dict(zip(("center", "left", "right"), bands)) if bands else None,
+                                "band_variation": variation}
                 continue
             repeatable = max(reading.variation, reading.wide_variation) <= self.verification_variation
-            if reading.verifies(self.target, self.acceptance_tolerance, self.verification_variation):
+            peak = reading.band_peak(self.target)
+            if peak - reading.band_variation > self.band_tolerance:
+                band_status = "band_detected"
+            elif peak + reading.band_variation <= self.band_tolerance:
+                band_status = "clear"
+            else:
+                band_status = "unverified"
+            if self._verifies(reading):
                 status = "verified"
             elif repeatable and abs(reading.score - self.target) - reading.variation > self.acceptance_tolerance:
                 status = "outside_tolerance"
             else:
-                status = "unverified"
-            records[sid] = {"status": status, "score": reading.score, "variation": reading.variation}
+                status = "band_detected" if band_status == "band_detected" else "unverified"
+            records[sid] = {
+                "status": status, "score": reading.score, "variation": reading.variation,
+                "band_status": band_status, "band_variation": reading.band_variation,
+                "bands": dict(zip(("center", "left", "right"), reading.bands)) if reading.bands else None,
+            }
         return {"seams": records, "registration_id": self.view_maps[name]["registration_id"]}
 
     def _audit_wall(
@@ -1499,10 +1552,12 @@ class UnattendedEyeRunner:
             "final_cleanup": cleanup,
             "deferred_views": deferred_views,
             "acceptance": {"target": self.target, "tolerance": self.acceptance_tolerance,
-                           "max_variation": self.verification_variation},
+                           "max_variation": self.verification_variation, "band_tolerance": self.band_tolerance},
             "review_queue": {
                 "seams": sorted(sid for sid, result in results.items()
                                 if sid not in verified_final and result["status"] != "operator_skipped"),
+                "bands": {name: sorted(sid for sid, result in entry["seams"].items()
+                                        if result.get("band_status") == "band_detected") for name, entry in audit.items()},
                 "overlaps": {name: sorted(sid for sid, result in records.items()
                                           if result["status"] in {"deferred", "disputed"})
                              for name, records in overlaps.items()},

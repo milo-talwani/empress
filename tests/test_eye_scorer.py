@@ -160,5 +160,24 @@ class EyeScorerTests(unittest.TestCase):
         self.assertEqual(result["reason"], "width_disagreement")
 
 
+    def test_dark_center_and_bright_shoulders_are_reported_even_if_the_mean_is_flat(self):
+        layout = build_layout_4x2()
+        mapping = {
+            "layout_hash": layout["hash"], "image_shape": [384, 384],
+            "width": 384, "height": 384, "kind": "homography",
+            "homography": np.eye(3).tolist(), "hull": [[0, 0], [383, 0], [383, 383], [0, 383]],
+        }
+        seam = next(s for s in layout["seams"] if s["axis"] == "v" and s["pos"] == 96)
+        image = np.full((384, 384), 120.0, np.float32)
+        image[:, [95, 96]] -= 10
+        image[:, [94, 97]] += 10
+        result = DenseEyeScorer(mapping, layout).score(image, np.zeros_like(image), seam["id"])
+        self.assertTrue(result["valid"])
+        self.assertAlmostEqual(result["score"], 0.0)
+        self.assertLess(result["bands"]["center"], -0.05)
+        self.assertGreater(result["bands"]["left"], 0.01)
+        self.assertGreater(result["bands"]["right"], 0.01)
+
+
 if __name__ == "__main__":
     unittest.main()

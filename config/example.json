@@ -41,6 +41,7 @@
     "final_cleanup": true,
     "target_contrast": 0.0,
     "acceptance_tolerance": 0.001,
+    "band_tolerance": 0.01,
     "verification_variation": 0.0005,
     "min_score_improvement": 0.001,
     "max_repeat_variation": 0.02,

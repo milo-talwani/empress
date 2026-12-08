@@ -113,3 +113,11 @@ improves and the other audited views reliably show no meaningful regression.
 If any cleanup changes are applied, `final-audit-after-cleanup.json` reports the
 wall with those changes in place. Review mode reports regressions for the operator.
 Set `control.final_cleanup=false` to keep the final stage entirely read-only.
+
+
+The audit also reports signed contrast for the seam center and both adjacent
+strips. The separate `control.band_tolerance` (default `0.01` in camera score
+units) catches profiles where bright and dark regions average to a good center
+score. A band prevents the seam from being listed as solved. Ordinary automatic
+trials also reject a clearly new or worse band. Band-only findings are reported
+for inspection, since a uniform brightness offset may not fix their shape.

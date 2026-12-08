@@ -186,5 +186,27 @@ class UnattendedRunnerTests(unittest.TestCase):
             self.assertIn("No verified focus", result["error"])
 
 
+    def test_final_audit_flags_repeatable_bands_even_with_a_flat_average(self):
+        layout = make_test_wall()
+        backend = SyntheticBackend(layout)
+        sid = layout["seams"][0]["id"]
+        frames = np.zeros((4, 4, 3), dtype=np.float32)
+
+        class Scorer:
+            grids = {sid: None}
+            def score(self, rgb, black, seam):
+                return {"valid": True, "score": 0.0, "wide_score": 0.0,
+                        "bands": {"center": -0.03, "left": 0.02, "right": 0.02}}
+
+        with tempfile.TemporaryDirectory() as tmp:
+            runner = UnattendedEyeRunner(Session(tmp), {"camera": {}, "control": {}}, layout, backend)
+            runner.view_maps["main"] = {"registration_id": "test"}
+            runner.view_blacks["main"] = frames
+            with patch.object(runner, "_configure_view", return_value=Scorer()),                     patch.object(runner, "_capture_clean", return_value=frames):
+                audit = runner._audit_view({"name": "main"}, {}, "gray160")
+            self.assertEqual(audit["seams"][sid]["status"], "band_detected")
+            self.assertEqual(audit["seams"][sid]["bands"]["left"], 0.02)
+
+
 if __name__ == "__main__":
     unittest.main()
