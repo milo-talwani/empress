@@ -74,7 +74,7 @@ class ShiftRetryTests(unittest.TestCase):
                 self.assertEqual(backend.shifts, 1)
                 self.assertFalse(backend.moved)
                 self.assertAlmostEqual(position(), 0.02 if keep else 0, places=3)
-                self.assertEqual(sid in report["solved_seams"], home == "better")
+                self.assertEqual(report["results"][sid].get("verified", False), home == "better")
                 if home == "tied":
                     retry = report["results"][sid]["camera_retry"]
                     self.assertEqual(retry["return_comparison"]["decision"], "tie")

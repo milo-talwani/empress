@@ -100,3 +100,16 @@ position and motor step retain their original behavior and report the retry
 as unavailable. `camera.retry_camera_shift=false` disables movement.
 `camera.retry_camera_max_pixels` limits the image displacement usable for this
 comparison (default `48`). This works in automatic and review modes.
+
+
+### Final audit
+
+At the end of every run, Empress revisits the configured views and records fresh,
+read-only measurements in `final-audit.json`. A seam is listed as solved only when
+it passes the final check in all audited views where it is covered. In automatic
+mode, if a previously verified seam now has a repeatable regression, Empress can
+try one cleanup pass. It keeps a cleanup adjustment only if the affected view
+improves and the other audited views reliably show no meaningful regression.
+If any cleanup changes are applied, `final-audit-after-cleanup.json` reports the
+wall with those changes in place. Review mode reports regressions for the operator.
+Set `control.final_cleanup=false` to keep the final stage entirely read-only.

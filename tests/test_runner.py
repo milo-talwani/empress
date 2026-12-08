@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import tempfile
+from unittest.mock import patch
 import unittest
 from pathlib import Path
 
@@ -11,7 +12,7 @@ import cv2
 import numpy as np
 
 from empress.layout import normalize_layout
-from empress.patches import patches_equal, snapshot_seams
+from empress.patches import get_seam_endpoints, offset_seam, patches_equal, snapshot_seams
 from empress.runner import SyntheticBackend, UnattendedEyeRunner
 from empress.session import Session, read_json
 
@@ -129,6 +130,60 @@ class UnattendedRunnerTests(unittest.TestCase):
             restored = run_backend.apply_patch(run_session, layout, baseline, 0.15, live=False, settle_seconds=0.0)
             self.assertTrue(patches_equal(restored, snapshot_seams(run_backend.get_helios_state())))
             self.assertTrue(patches_equal(restored, baseline))
+
+
+    def test_final_audit_rechecks_the_wall_and_retries_a_confirmed_regression_once(self):
+        layout = make_test_wall()
+        seam, neighbor = layout["seams"][:2]
+        sid, other_id = seam["id"], neighbor["id"]
+        backend = SyntheticBackend(layout, cam_size=(1100, 760))
+        attempts = []
+        audits = []
+
+        def position(item):
+            return get_seam_endpoints(snapshot_seams(backend.get_helios_state()), item)[0][0]
+
+        class Runner(UnattendedEyeRunner):
+            def _tune_with_retry(self, view, scorer, item, limit, label, locator, pattern, *, apply):
+                attempts.append(item["id"])
+                current = snapshot_seams(backend.get_helios_state())
+                candidate = offset_seam(current, item, 0.01)
+                if apply:
+                    self._write(candidate)
+                return {"status": "improved", "verified": True, "score": 0.0}, candidate, scorer
+
+            def _compare_in_view(self, name, scorer, sid, candidate, label, **kwargs):
+                return {"decision": "candidate", "repeatable": True}
+
+            def _audit_view(self, view, locator, pattern):
+                audits.append((position(seam), position(neighbor)))
+                regressed = position(seam) < 0.015
+                return {"seams": {sid: {"status": "outside_tolerance" if regressed else "verified", "score": 0.02},
+                                  other_id: {"status": "verified", "score": 0.0}}}
+
+        with tempfile.TemporaryDirectory() as tmp:
+            runner = Runner(Session(tmp), {"camera": {}, "control": {"capture_frames": 2}}, layout, backend,
+                            only_seam_ids={sid, other_id})
+            report = runner.run()
+            self.assertEqual(audits, [(0.01, 0.01), (0.02, 0.01)])
+            self.assertEqual(attempts.count(sid), 2)
+            self.assertEqual(attempts.count(other_id), 1)
+            self.assertEqual(report["regressions_at_final_check"], {sid: ["main"]})
+            self.assertEqual(report["solved_seams"], sorted([sid, other_id]))
+            self.assertEqual(report["final_cleanup"][sid]["status"], "improved")
+            self.assertTrue(runner.session.path("final-audit-after-cleanup.json").is_file())
+            runner.run(resume=True)
+            self.assertEqual(attempts.count(sid), 2)
+
+    def test_read_only_audit_does_not_run_focus_probe_or_write(self):
+        layout = make_test_wall()
+        backend = SyntheticBackend(layout, cam_size=(1100, 760))
+        with tempfile.TemporaryDirectory() as tmp:
+            runner = UnattendedEyeRunner(Session(tmp), {"camera": {"auto_defocus": True}, "control": {}}, layout,
+                                        backend)
+            with patch.object(runner, "_select_focus", side_effect=AssertionError("focus probe writes to HELIOS")),                     patch.object(backend, "apply_patch", side_effect=AssertionError("audit writes to HELIOS")):
+                result = runner._audit_view({"name": "main"}, {}, "gray160")
+            self.assertIn("No verified focus", result["error"])
 
 
 if __name__ == "__main__":

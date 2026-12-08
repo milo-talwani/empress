@@ -542,7 +542,7 @@ class UnattendedEyeRunner:
 
     def _prepare_view(
         self, view: dict[str, Any], locator_meta: dict[str, Any], measure_pattern_name: str,
-        *, position_camera: bool = True,
+        *, position_camera: bool = True, allow_focus_probe: bool = True,
     ) -> str:
         vname = str(view["name"])
         if position_camera:
@@ -550,6 +550,8 @@ class UnattendedEyeRunner:
             if vname in self.focus_by_view:
                 self.backend.set_measurement_focus(self.focus_by_view[vname])
             elif bool(self.cam_cfg.get("auto_defocus", self.live)) and not self.dry_run:
+                if not allow_focus_probe:
+                    raise FocusUnavailable(f"No verified focus available for read-only audit of {vname}")
                 self._select_focus(view, locator_meta, measure_pattern_name)
         black_rgb, loc_rgb, ref_rgb, mapping = self._capture_pose(vname, locator_meta, measure_pattern_name)
         self.view_blacks[vname] = black_rgb
@@ -764,6 +766,16 @@ class UnattendedEyeRunner:
             settle_seconds=float(self.ctrl_cfg.get("settle_seconds", 0.6)),
         )
 
+    def _reading_from_captures(self, captures: list[dict[str, Any]]) -> SeamReading | None:
+        if not captures or not all(capture["valid"] for capture in captures):
+            return None
+        narrow = np.array([capture["score"] for capture in captures])
+        wide = np.array([capture["wide_score"] for capture in captures])
+        variation, wide_variation = float(np.ptp(narrow)), float(np.ptp(wide))
+        if max(variation, wide_variation) > float(self.ctrl_cfg.get("max_repeat_variation", 0.02)):
+            return None
+        return SeamReading(float(np.median(narrow)), variation, float(np.median(wide)), wide_variation)
+
     def _reading(self, view: str, scorer: DenseEyeScorer, sid: str, label: str) -> SeamReading | None:
         captures = []
         rgb = None
@@ -779,21 +791,16 @@ class UnattendedEyeRunner:
                     captures.append({"valid": False, "reason": "unstable_capture"})
                     break
                 captures.append(scorer.score(rgb, self.view_blacks[view], sid))
-            if all(capture["valid"] for capture in captures):
-                values = np.array([capture["score"] for capture in captures])
-                wide_values = np.array([capture["wide_score"] for capture in captures])
-                variation = float(np.ptp(values))
-                wide_variation = float(np.ptp(wide_values))
-                if max(variation, wide_variation) <= float(self.ctrl_cfg.get("max_repeat_variation", 0.02)):
-                    score = float(np.median(values))
-                    if self.ctrl_cfg.get("save_trial_captures"):
-                        path = self.session.path("captures", f"{label}.npz")
-                        np.savez_compressed(path, image=rgb, black=self.view_blacks[view])
-                    atomic_write_json(self.session.path("measurements", f"{label}.json"), {
-                        "view": view, "seam": sid, "score": score, "variation": variation,
-                        "captures": captures, "registration_id": self.view_maps[view]["registration_id"],
-                    })
-                    return SeamReading(score, variation, float(np.median(wide_values)), wide_variation)
+            reading = self._reading_from_captures(captures)
+            if reading is not None:
+                if self.ctrl_cfg.get("save_trial_captures"):
+                    path = self.session.path("captures", f"{label}.npz")
+                    np.savez_compressed(path, image=rgb, black=self.view_blacks[view])
+                atomic_write_json(self.session.path("measurements", f"{label}.json"), {
+                    "view": view, "seam": sid, "score": reading.score, "variation": reading.variation,
+                    "captures": captures, "registration_id": self.view_maps[view]["registration_id"],
+                })
+                return reading
             self.session.event("seam_measurement_retake", view=view, seam=sid, attempt=attempt)
         if rgb is not None and self.ctrl_cfg.get("save_trial_captures"):
             np.savez_compressed(self.session.path("captures", f"{label}.npz"), image=rgb, black=self.view_blacks[view])
@@ -804,11 +811,14 @@ class UnattendedEyeRunner:
 
     def _configure_view(
         self, view: dict[str, Any], locator: dict[str, Any], pattern: str, *, position_camera: bool = True,
+        allow_focus_probe: bool = True,
     ) -> DenseEyeScorer:
         self.view_maps.clear()
         self.view_blacks.clear()
         self.view_refs.clear()
-        name = self._prepare_view(view, locator, pattern, position_camera=position_camera)
+        name = self._prepare_view(
+            view, locator, pattern, position_camera=position_camera, allow_focus_probe=allow_focus_probe,
+        )
         return DenseEyeScorer(self.view_maps[name], self.layout, tone_curve=self.tone_by_view.get(name))
 
     def _widths_confirm(self, before: SeamReading, after: SeamReading) -> bool:
@@ -1172,6 +1182,99 @@ class UnattendedEyeRunner:
                         "verified": accepted and comparison.get("candidate_verified", False),
                         "review_verification": comparison}
 
+    def _audit_view(
+        self, view: dict[str, Any], locator: dict[str, Any], pattern: str,
+    ) -> dict[str, Any]:
+        """Score the same settled wall state across this view without a seam trial."""
+        name = str(view["name"])
+        frames = int(self.ctrl_cfg.get("capture_frames", 30))
+        repeats = max(2, int(self.ctrl_cfg.get("repeats", 2)))
+        lighting_limit = float(self.ctrl_cfg.get("max_brightness_drift", 0.05))
+        for attempt in range(2):
+            try:
+                scorer = self._configure_view(view, locator, pattern, allow_focus_probe=False)
+                captures = {sid: [] for sid in scorer.grids if sid not in self.exclude_seam_ids}
+                for _ in range(repeats):
+                    rgb = self._capture_clean(name, frames, brightness_limit=lighting_limit)
+                    for sid in captures:
+                        captures[sid].append(scorer.score(rgb, self.view_blacks[name], sid))
+                break
+            except (CaptureConditionsChanged, FocusUnavailable, UnstableCapture) as exc:
+                self.tone_by_view.pop(name, None)
+                if isinstance(exc, FocusUnavailable) or attempt:
+                    return {"seams": {}, "error": str(exc)}
+        records = {}
+        for sid, scores in captures.items():
+            reading = self._reading_from_captures(scores)
+            if reading is None:
+                reasons = sorted({row.get("reason", "unstable_repeats") for row in scores})
+                records[sid] = {"status": "unverified", "reasons": reasons}
+                continue
+            repeatable = max(reading.variation, reading.wide_variation) <= self.verification_variation
+            if reading.verifies(self.target, self.acceptance_tolerance, self.verification_variation):
+                status = "verified"
+            elif repeatable and abs(reading.score - self.target) - reading.variation > self.acceptance_tolerance:
+                status = "outside_tolerance"
+            else:
+                status = "unverified"
+            records[sid] = {"status": status, "score": reading.score, "variation": reading.variation}
+        return {"seams": records, "registration_id": self.view_maps[name]["registration_id"]}
+
+    def _audit_wall(
+        self, views: dict[str, dict[str, Any]], locator: dict[str, Any], pattern: str,
+        coverage: dict[str, list[str]], label: str,
+    ) -> dict[str, Any]:
+        expected = read_json(self.session.path("expected.json"))
+        if not patches_equal(expected, snapshot_seams(self.backend.get_helios_state())):
+            raise EmpressError("External seam changes detected before final audit")
+        records = {}
+        for name, view in views.items():
+            audit = self._audit_view(view, locator, pattern)
+            for sid in coverage.get(name, []):
+                if sid not in self.exclude_seam_ids:
+                    audit["seams"].setdefault(sid, {"status": "unverified", "reasons": ["view_unavailable"]})
+            records[name] = audit
+        if not patches_equal(expected, snapshot_seams(self.backend.get_helios_state())):
+            raise EmpressError("External seam changes detected during final audit")
+        atomic_write_json(self.session.path(f"{label}.json"), records)
+        return records
+
+    def _clean_up_regressions(
+        self, regressions: dict[str, list[str]], views: dict[str, dict[str, Any]],
+        audit: dict[str, Any], seams: dict[str, dict[str, Any]], locator: dict[str, Any], pattern: str, limit: int,
+    ) -> dict[str, Any]:
+        """Try each regression once and preserve every audited view's result."""
+        records = {}
+        for sid, regressed_views in regressions.items():
+            name = max(regressed_views, key=lambda view: abs(audit[view]["seams"][sid]["score"] - self.target))
+            view = views[name]
+            comparisons = {}
+            try:
+                scorer = self._configure_view(view, locator, pattern, allow_focus_probe=False)
+                _, candidate, _ = self._tune_with_retry(
+                    view, scorer, seams[sid], limit, f"cleanup-{name}-{sid}", locator, pattern, apply=False,
+                )
+                if candidate is None:
+                    records[sid] = {"status": "kept_current"}
+                    continue
+                for other, other_view in views.items():
+                    if sid not in audit[other]["seams"]:
+                        continue
+                    scorer = self._configure_view(other_view, locator, pattern, allow_focus_probe=False)
+                    comparisons[other] = self._compare_in_view(
+                        other, scorer, sid, candidate, f"cleanup-{name}-{sid}-{other}",
+                    )
+            except (CaptureConditionsChanged, FocusUnavailable, UnstableCapture) as exc:
+                records[sid] = {"status": "unverified", "reason": str(exc)}
+                continue
+            accepted = comparisons[name]["decision"] == "candidate" and all(
+                self._home_allows_shift(comparison) for comparison in comparisons.values()
+            )
+            if accepted:
+                SeamTrial(self.session, self.backend.get_helios_state, self._write).accept(candidate)
+            records[sid] = {"status": "improved" if accepted else "kept_current", "comparisons": comparisons}
+        return records
+
     def _run_seams(
         self, locator: dict[str, Any], pattern: str, passes: int | None, resume: bool,
     ) -> dict[str, Any]:
@@ -1359,18 +1462,47 @@ class UnattendedEyeRunner:
         covered = {sid for ids in coverage.values() for sid in ids}
         for sid in covered - results.keys() - self.exclude_seam_ids:
             results[sid] = {"status": "deferred", "reason": "no_verified_measurement"}
+        audit = self._audit_wall(views, locator, pattern, coverage, "final-audit")
+        regressions = {
+            sid: [name for name, entry in audit.items()
+                  if entry["seams"].get(sid, {}).get("status") == "outside_tolerance"]
+            for sid, result in results.items()
+            if result.get("verified") and result["status"] not in {"operator_skipped", "operator_override"}
+        }
+        regressions = {sid: names for sid, names in regressions.items() if names}
+        cleanup = checkpoint.get("final_cleanup")
+        if cleanup is None:
+            cleanup = {}
+            if regressions and self.review is None and self.ctrl_cfg.get("final_cleanup", True):
+                # Persist the one-pass boundary before making any cleanup writes.
+                checkpoint["final_cleanup"] = {}
+                atomic_write_json(key, checkpoint)
+                cleanup = self._clean_up_regressions(regressions, views, audit, seams, locator, pattern, limit)
+                if any(row["status"] == "improved" for row in cleanup.values()):
+                    audit = self._audit_wall(views, locator, pattern, coverage, "final-audit-after-cleanup")
+            checkpoint["final_cleanup"] = cleanup
+            atomic_write_json(key, checkpoint)
+        audited = {}
+        for view_audit in audit.values():
+            for sid, row in view_audit["seams"].items():
+                audited.setdefault(sid, []).append(row["status"])
+        verified_final = {sid for sid, statuses in audited.items() if all(status == "verified" for status in statuses)}
+        covered.update(audited)
         final_seams = snapshot_seams(self.backend.get_helios_state())
         atomic_write_json(self.session.path("automatic-eye-seams.json"), final_seams)
         summary = {
             "results": results,
             "overlaps": overlaps,
             "coverage_by_view": coverage,
+            "final_audit": audit,
+            "regressions_at_final_check": regressions,
+            "final_cleanup": cleanup,
             "deferred_views": deferred_views,
             "acceptance": {"target": self.target, "tolerance": self.acceptance_tolerance,
                            "max_variation": self.verification_variation},
             "review_queue": {
                 "seams": sorted(sid for sid, result in results.items()
-                                if not result.get("verified") and result["status"] != "operator_skipped"),
+                                if sid not in verified_final and result["status"] != "operator_skipped"),
                 "overlaps": {name: sorted(sid for sid, result in records.items()
                                           if result["status"] in {"deferred", "disputed"})
                              for name, records in overlaps.items()},
@@ -1379,7 +1511,7 @@ class UnattendedEyeRunner:
             "uncovered_seams": sorted(set(seams) - covered),
             "disputed_seams": sorted({sid for records in overlaps.values() for sid, result in records.items()
                                       if result["status"] == "disputed"}),
-            "solved_seams": sorted(sid for sid, result in results.items() if result.get("verified")),
+            "solved_seams": sorted(verified_final),
             "excluded_seams": sorted(self.exclude_seam_ids),
         }
         atomic_write_json(self.session.path("summary.json"), summary)
