@@ -5,7 +5,7 @@ Clean, self-contained LED wall seam-correction toolkit targeting:
 - **Tenveo 4K USB camera** via macOS AVFoundation (`4K UVC Camera` numeric index lookup + optional `uvc-util` USB UVC controls)
 - **Mac-hosted HDMI pattern broadcaster** (`empress serve-canvas`, e.g. `192.168.0.250:8770`) viewed in fullscreen Chrome/Edge on the Windows HDMI laptop (`192.168.0.3`) — no SSH or Python install required on Windows.
 
-Built around a **simulated-eye signed-contrast zero-crossing loop** with robust partial-view ArUco registration, measured black-frame subtraction, displaced in-tile control strips, motion/occlusion guards, and pluggable **anchor** support for future geometric-adjustment integration (`total = anchor + visual_residual`).
+The runner starts from the current HELIOS settings and tunes one seam at a time with repeated optical measurements. It scans camera views in configuration order. New seams in each view are handled before seams that overlap earlier views. Overlap decisions compare the same candidate settings from both positions.
 
 ## Quick Start
 
@@ -36,3 +36,21 @@ Built around a **simulated-eye signed-contrast zero-crossing loop** with robust 
 # 7. Unattended simulated-eye run (requires ordering_verified: true in session/layout.json)
 .venv/bin/empress run-eye --session session/eye01 --config config/example.json --layout session/layout.json --live
 ```
+
+
+## Pilot a live run
+
+Use a fresh session and pass `--only-seam ID --max-trials 6` to limit the first run to one seam.
+You can repeat `--only-seam` for additional seams. The dry run displays patterns and reports
+coverage and signed scores without writing seam settings. Live results and overlap comparisons are
+recorded in `summary.json`, and repeated measurements are saved under `measurements/`.
+
+The default target is zero contrast. Use `control.target_contrast` only after validating another target
+against seams that look correct on your wall. An optional `control.primary_view` names a camera pose
+to use when reliable overlapping views favor different settings. Use distinct names for poses.
+
+On cameras with USB controls, configure optional `camera.capture_controls` using the UVC control
+names for gain and other manual values. Per-view `ptz` settings can override focus,
+`exposure_time_abs`, gain, and `white_balance_temp`. The camera settings are checked after opening
+the stream. Resume with the same layout, view settings, and seam selection. Start a new session
+when switching from the prior pass-based workflow.

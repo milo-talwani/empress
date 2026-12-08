@@ -206,6 +206,7 @@ def _run_runner(args: argparse.Namespace, dry_run: bool) -> None:
             dry_run=dry_run,
             anchor_patch=anchor_patch,
             exclude_seam_ids=exclude_seam_ids,
+            only_seam_ids=set(getattr(args, "only_seam", []) or []),
         )
         res = runner.run(passes=getattr(args, "passes", None), resume=getattr(args, "resume", False))
         _emit(res)
@@ -433,7 +434,10 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--layout", required=True)
     p.add_argument("--anchor-patch")
     p.add_argument("--exclude-seams-from", action="append", default=[])
-    p.add_argument("--passes", type=int, default=None)
+    p.add_argument("--max-trials", "--passes", dest="passes", type=int, default=None,
+                   help="Maximum trial settings per seam search")
+    p.add_argument("--only-seam", action="append", default=[], metavar="ID",
+                   help="Restrict seam writes to this seam ID; repeat for multiple seams")
     p.add_argument("--resume", action="store_true")
     p.add_argument("--live", action="store_true")
     p.add_argument("--synthetic", action="store_true")
