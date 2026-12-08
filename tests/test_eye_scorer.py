@@ -7,7 +7,7 @@ import unittest
 import cv2
 import numpy as np
 
-from empress.eye_scorer import EyeScorer, bands_to_signed_channels, detect_occlusion
+from empress.eye_scorer import DenseEyeScorer, EyeScorer, bands_to_signed_channels, detect_occlusion
 from empress.layout import normalize_layout
 from empress.patterns import generate_locator_pattern
 from empress.registration import register_locator
@@ -117,6 +117,30 @@ class EyeScorerTests(unittest.TestCase):
         clip_res = scorer.score(clipped, black_rgb=black)
         self.assertGreater(len(clip_res["valid_seam_ids"]), 0)
         self.assertLess(len(clip_res["valid_seam_ids"]), len(clip_res["covered_seam_ids"]))
+
+
+    def test_dense_scorer_uses_interior_and_sides_with_different_brightness(self):
+        layout = build_layout_4x2()
+        width, height = layout["width"], layout["height"]
+        mapping = {
+            "layout_hash": layout["hash"], "image_shape": [height, width],
+            "width": width, "height": height, "kind": "homography",
+            "homography": np.eye(3).tolist(), "hull": [[0, 0], [383, 0], [383, 383], [0, 383]],
+        }
+        seam = next(item for item in layout["seams"] if item["axis"] == "v" and item["pos"] == 96)
+        image = np.full((height, width), 120.0, np.float32)
+        image[:, 96:] = 140.0
+        black = np.zeros_like(image)
+        dense = DenseEyeScorer(mapping, layout)
+        start, end = seam["start"], seam["start"] + seam["span"]
+        image[start:start + 12, 94:98] = 220
+        reference = dense.score(image, black, seam["id"])
+        self.assertTrue(reference["valid"])
+        self.assertLess(abs(reference["score"]), 0.01)
+        image[start + 16:end - 16, 94:98] -= 8
+        trial = dense.score(image, black, seam["id"])
+        self.assertTrue(trial["valid"])
+        self.assertLess(trial["score"], reference["score"] - 0.02)
 
 
 if __name__ == "__main__":

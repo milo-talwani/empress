@@ -394,3 +394,62 @@ def render_eye_overlay(
                 color = (max(0, 255 - strength), max(0, 255 - strength), 255)  # RGB dark -> blue
         cv2.line(vis, tuple(uv[0]), tuple(uv[1]), color, 2)
     return vis
+
+class DenseEyeScorer:
+    """Measure a whole seam interior with a local brightness baseline on each side."""
+
+    def __init__(self, mapping: dict[str, Any], layout: dict[str, Any]) -> None:
+        if mapping.get("layout_hash") != layout["hash"]:
+            raise EmpressError("Locator mapping layout_hash does not match layout.hash")
+        self.image_shape = tuple(mapping["image_shape"][:2])
+        self.offsets = np.arange(-7.0, 7.1, 0.5)
+        self.grids: dict[str, np.ndarray] = {}
+        h, w = self.image_shape
+        for seam in layout["seams"]:
+            span = seam["span"]
+            if span < 20 or min(seam["neg_width"], seam["pos_width"]) < 8:
+                continue
+            margin = min(16, span // 4)
+            along = np.arange(margin, span - margin, 2.0) + seam["start"]
+            cross = self.offsets + seam["pos"] - 0.5
+            x, y = np.meshgrid(cross, along)
+            if seam["axis"] == "h":
+                x, y = y, x
+            wall = np.stack((x, y), axis=-1)
+            corners = wall[np.ix_([0, -1], [0, -1])].reshape(-1, 2)
+            if not points_in_hull(mapping, corners):
+                continue
+            uv = project_points(mapping, wall.reshape(-1, 2)).reshape(wall.shape)
+            if ((uv[..., 0] >= 1) & (uv[..., 0] <= w - 2) &
+                    (uv[..., 1] >= 1) & (uv[..., 1] <= h - 2)).all():
+                self.grids[seam["id"]] = uv.astype(np.float32)
+
+    def score(
+        self, rgb: np.ndarray, black_rgb: np.ndarray, seam_id: str,
+    ) -> dict[str, Any]:
+        if seam_id not in self.grids:
+            return {"valid": False, "reason": "seam_outside_registered_view"}
+        if rgb.shape[:2] != self.image_shape or black_rgb.shape != rgb.shape:
+            raise EmpressError("Capture shape differs from the registered view")
+        u, v = (np.ascontiguousarray(axis) for axis in np.moveaxis(self.grids[seam_id], -1, 0))
+        raw = cv2.remap(rgb, u, v, cv2.INTER_LINEAR)
+        black = cv2.remap(black_rgb, u, v, cv2.INTER_LINEAR)
+        if not np.isfinite(raw).all() or not np.isfinite(black).all():
+            return {"valid": False, "reason": "nonfinite_capture"}
+        if (raw >= 245.0).mean() > 0.01:
+            return {"valid": False, "reason": "clipped"}
+        samples = np.maximum(to_luminance(raw) - to_luminance(black), 0.0)
+        left = np.median(samples[:, self.offsets <= -4.5], axis=1)
+        right = np.median(samples[:, self.offsets >= 4.5], axis=1)
+        usable = (left >= 15.0) & (right >= 15.0)
+        if usable.mean() < 0.9:
+            return {"valid": False, "reason": "low_signal"}
+        core = np.abs(self.offsets) <= 2.5
+        fraction = (self.offsets[core] + 5.75) / 11.5
+        baseline = left[:, None] * (1 - fraction) + right[:, None] * fraction
+        contrast = ((samples[usable][:, core] - baseline[usable]) / baseline[usable]).mean(axis=1)
+        return {
+            "valid": True,
+            "score": float(np.median(contrast)),
+            "profile": contrast.tolist(),
+        }
